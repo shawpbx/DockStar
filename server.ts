@@ -43,6 +43,11 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
   'docker/Dockerfile': { label: 'docker/Dockerfile', language: 'dockerfile', relPath: 'docker/Dockerfile' },
   'docker/supervisord.conf': { label: 'docker/supervisord.conf', language: 'ini', relPath: 'docker/supervisord.conf' },
   'docker/docker-compose.yml': { label: 'docker/docker-compose.yml', language: 'yaml', relPath: 'docker/docker-compose.yml' },
+  '.github/workflows/docker-publish.yml': {
+    label: '.github/workflows/docker-publish.yml',
+    language: 'yaml',
+    relPath: '.github/workflows/docker-publish.yml',
+  },
 };
 
 export interface HeardEntry {

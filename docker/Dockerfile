@@ -33,7 +33,7 @@ COPY backend ./backend
 COPY --from=frontend-builder /build/dist ./dist
 COPY config/MMDVM.ini /etc/mmdvmhost/MMDVM.ini
 COPY config/CrossMode.ini /etc/mmdvmhost/CrossMode.ini
-COPY docker/supervisord.conf /etc/supervisor/conf.d/dockstar.conf
+COPY docker/supervisord.conf /etc/supervisor/supervisord.conf
 
 RUN mkdir -p /var/log/mmdvm /var/log/supervisor
 

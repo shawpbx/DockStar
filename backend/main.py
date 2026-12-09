@@ -1,0 +1,1064 @@
+"""
+DockStar FastAPI Backend
+
+Container-native MMDVM digital voice hotspot dashboard backend designed for
+Debian Docker environments (uses supervisorctl instead of systemd/sudo).
+
+Environment variables:
+  MOCK_MODE=true|false        Enable simulated MMDVMHost process & log traffic
+  MMDVM_INI_PATH              Path to MMDVM.ini (default: ./config/MMDVM.ini)
+  MMDVM_LOG_DIR               Directory for MMDVM-YYYY-MM-DD.log (default: ./logs)
+  SUPERVISOR_PROGRAM          Supervisor program name (default: mmdvmhost)
+  DOCKSTAR_STATIC_DIR         Optional built frontend directory (default: ./dist)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import configparser
+import json
+import os
+import random
+import re
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import AsyncGenerator, Literal, Optional
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+
+from backend.mmdvm_parser import HeardEntry, parse_mmdvm_line
+
+MOCK_MODE = os.getenv("MOCK_MODE", "true").lower() in {"1", "true", "yes", "on"}
+MMDVM_INI_PATH = Path(os.getenv("MMDVM_INI_PATH", "./config/MMDVM.ini")).resolve()
+CROSSMODE_INI_PATH = Path(os.getenv("CROSSMODE_INI_PATH", "./config/CrossMode.ini")).resolve()
+MMDVM_LOG_DIR = Path(os.getenv("MMDVM_LOG_DIR", "./logs")).resolve()
+SUPERVISOR_PROGRAM = os.getenv("SUPERVISOR_PROGRAM", "mmdvmhost")
+STATIC_DIR = Path(os.getenv("DOCKSTAR_STATIC_DIR", "./dist")).resolve()
+
+# Strict validation regexes
+CALLSIGN_RE = re.compile(r"^[A-Z0-9/-]{3,12}$")
+UART_PORT_RE = re.compile(r"^/dev/[a-zA-Z0-9._/-]{1,60}$")
+HOST_RE = re.compile(r"^[a-zA-Z0-9.-]{1,128}$")
+ALLOWED_BAUD_RATES = {9600, 19200, 38400, 57600, 115200, 230400, 460800}
+ALLOWED_ACTIONS = {"start", "stop", "restart"}
+ALLOWED_BRIDGES = ("ysf2dmr", "dmr2ysf", "ysf2p25", "ysf2nxdn", "dmr2nxdn")
+ALLOWED_PROGRAM_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+
+if not ALLOWED_PROGRAM_RE.match(SUPERVISOR_PROGRAM):
+    raise ValueError("Invalid SUPERVISOR_PROGRAM name")
+
+app = FastAPI(title="DockStar MMDVM API", version="1.0.0")
+
+
+# ---------------------------------------------------------------------------
+# In-memory runtime state (for Mock Mode & active carrier tracking)
+# ---------------------------------------------------------------------------
+class RuntimeState:
+    def __init__(self) -> None:
+        self.mock_running: bool = True
+        self.mock_started_at: datetime = datetime.now(timezone.utc)
+        self.active_transmission: Optional[dict] = None
+        self.mock_task: Optional[asyncio.Task] = None
+        self.mock_bridges: dict[str, bool] = {b: False for b in ALLOWED_BRIDGES}
+
+
+state = RuntimeState()
+
+MOCK_STATIONS = [
+    ("K0RMX", "3108412", "DMR Slot 2", "DMR", "TG 91", "Net"),
+    ("W7BKR", "3153019", "DMR Slot 2", "DMR", "TG 3100", "Net"),
+    ("N0VLT", "3108904", "DMR Slot 1", "DMR", "TG 3108", "RF"),
+    ("KD9FPL", "3117220", "YSF", "YSF", "US-AmericaLink", "Net"),
+    ("WA6HZN", "3106551", "D-Star", "D-Star", "REF030C", "Net"),
+    ("VE3MTR", "3024118", "DMR Slot 2", "DMR", "TG 91", "Net"),
+    ("K9PQR", "3117892", "P25", "P25", "TG 10200", "Net"),
+    ("W0DSK", "3104829", "DMR Slot 2", "DMR", "TG 31088", "RF"),
+    ("AA4LNK", "3112044", "NXDN", "NXDN", "TG 65000", "Net"),
+    ("G4TKR", "2351904", "DMR Slot 2", "DMR", "TG 91", "Net"),
+]
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Models for MMDVM.ini Configuration
+# ---------------------------------------------------------------------------
+class ModeToggles(BaseModel):
+    dmr: bool = True
+    ysf: bool = True
+    dstar: bool = True
+    nxdn: bool = False
+    p25: bool = False
+    dmrNetwork: bool = True
+    ysfNetwork: bool = True
+    dstarNetwork: bool = True
+    nxdnNetwork: bool = False
+    p25Network: bool = False
+
+
+class ModemConfig(BaseModel):
+    """MMDVM [Modem] section (defaults to ZUM Radio ZUMspot-USB)."""
+
+    protocol: Literal["uart", "i2c"] = "uart"
+    uartPort: str = Field("/dev/ttyACM0", min_length=6, max_length=64)
+    uartSpeed: int = Field(115200)
+    rxInvert: bool = False
+    txInvert: bool = False
+    pttInvert: bool = False
+    txDelay: int = Field(100, ge=0, le=1000)
+    rxOffset: int = Field(0, ge=-2000, le=2000)
+    txOffset: int = Field(0, ge=-2000, le=2000)
+    dmrDelay: int = Field(0, ge=0, le=200)
+    rxLevel: int = Field(50, ge=0, le=100)
+    txLevel: int = Field(50, ge=0, le=100)
+    rfLevel: int = Field(100, ge=0, le=100)
+
+    @field_validator("uartPort")
+    @classmethod
+    def validate_uart_port(cls, v: str) -> str:
+        cleaned = v.replace("\r", "").replace("\n", "").strip()
+        if not UART_PORT_RE.match(cleaned) or ".." in cleaned:
+            raise ValueError("UART port must be a valid Linux device path under /dev/ (e.g. /dev/ttyACM0).")
+        return cleaned
+
+    @field_validator("uartSpeed")
+    @classmethod
+    def validate_uart_speed(cls, v: int) -> int:
+        if v not in ALLOWED_BAUD_RATES:
+            raise ValueError(f"UART speed must be one of {sorted(ALLOWED_BAUD_RATES)}.")
+        return v
+
+
+class DmrNetworkConfig(BaseModel):
+    """MMDVM [DMR Network] BrandMeister Master & Hotspot Security configuration."""
+
+    type: Literal["Direct", "Gateway"] = "Direct"
+    remoteAddress: str = Field("3102.master.brandmeister.network", min_length=1, max_length=128)
+    remotePort: int = Field(62031, ge=1, le=65535)
+    localPort: int = Field(62032, ge=1, le=65535)
+    jitter: int = Field(360, ge=0, le=2000)
+    slot1: bool = True
+    slot2: bool = True
+    password: Optional[str] = Field(default=None, max_length=128)
+    clearPassword: bool = False
+
+    @field_validator("remoteAddress")
+    @classmethod
+    def validate_remote_address(cls, v: str) -> str:
+        cleaned = v.replace("\r", "").replace("\n", "").strip()
+        if not HOST_RE.match(cleaned):
+            raise ValueError("DMR Network address must be a valid hostname or IPv4 address.")
+        return cleaned
+
+    @field_validator("password")
+    @classmethod
+    def sanitize_password(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return v.replace("\r", "").replace("\n", "")
+
+
+class MmdvmConfigPayload(BaseModel):
+    callsign: str = Field(..., min_length=3, max_length=12)
+    dmrId: int = Field(..., ge=1, le=16777215)
+    duplex: bool = False
+    timeout: int = Field(180, ge=0, le=3600)
+    rfModeHang: int = Field(10, ge=0, le=120)
+    rxFrequency: int = Field(..., ge=50_000_000, le=1_300_000_000)
+    txFrequency: int = Field(..., ge=50_000_000, le=1_300_000_000)
+    power: int = Field(1, ge=0, le=100)
+    latitude: float = Field(..., ge=-90.0, le=90.0)
+    longitude: float = Field(..., ge=-180.0, le=180.0)
+    height: int = Field(0, ge=-500, le=10000)
+    location: str = Field("", max_length=64)
+    description: str = Field("", max_length=80)
+    dmrColorCode: int = Field(1, ge=0, le=15)
+    modes: ModeToggles
+    modem: ModemConfig = Field(default_factory=ModemConfig)
+    dmrNetwork: DmrNetworkConfig = Field(default_factory=DmrNetworkConfig)
+
+    @field_validator("callsign")
+    @classmethod
+    def validate_callsign(cls, v: str) -> str:
+        cleaned = v.strip().upper()
+        if not CALLSIGN_RE.match(cleaned):
+            raise ValueError("Callsign must be 3-12 alphanumeric characters (A-Z, 0-9, /, -).")
+        return cleaned
+
+    @field_validator("location", "description")
+    @classmethod
+    def strip_newlines(cls, v: str) -> str:
+        # Prevent INI line-injection attacks
+        return v.replace("\r", "").replace("\n", "").strip()
+
+
+# ---------------------------------------------------------------------------
+# INI Helpers (Preserves unrelated sections & comments)
+# ---------------------------------------------------------------------------
+def _read_ini_parser() -> configparser.ConfigParser:
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str  # preserve exact key case for MMDVMHost
+    if not MMDVM_INI_PATH.exists():
+        raise HTTPException(status_code=404, detail=f"MMDVM.ini not found at {MMDVM_INI_PATH}")
+    parser.read(MMDVM_INI_PATH, encoding="utf-8")
+    return parser
+
+
+def _get_bool(parser: configparser.ConfigParser, section: str, key: str, default: bool = False) -> bool:
+    if not parser.has_option(section, key):
+        return default
+    return parser.get(section, key).strip() in {"1", "true", "True", "yes"}
+
+
+def _get_int(parser: configparser.ConfigParser, section: str, key: str, default: int = 0) -> int:
+    try:
+        return int(float(parser.get(section, key).strip()))
+    except (configparser.Error, ValueError):
+        return default
+
+
+def _get_float(parser: configparser.ConfigParser, section: str, key: str, default: float = 0.0) -> float:
+    try:
+        return float(parser.get(section, key).strip())
+    except (configparser.Error, ValueError):
+        return default
+
+
+def _mask_ini_secrets(raw_text: str) -> str:
+    """Redact Password and DMRPassword values before returning raw INI previews to the browser."""
+    masked_lines: list[str] = []
+    for line in raw_text.splitlines():
+        if re.match(r"^\s*(?:DMR)?Password\s*=\s*\S+", line, re.IGNORECASE):
+            key = line.split("=", 1)[0]
+            masked_lines.append(f"{key}=••••••••")
+        else:
+            masked_lines.append(line)
+    return "\n".join(masked_lines) + ("\n" if raw_text.endswith("\n") else "")
+
+
+def read_config_dict() -> dict:
+    parser = _read_ini_parser()
+    raw_text = MMDVM_INI_PATH.read_text(encoding="utf-8")
+    existing_pw = parser.get("DMR Network", "Password", fallback="").strip()
+    raw_type = parser.get("DMR Network", "Type", fallback="Direct").strip()
+    dmr_net_type = "Gateway" if raw_type.lower() == "gateway" else "Direct"
+
+    return {
+        "iniPath": str(MMDVM_INI_PATH),
+        "callsign": parser.get("General", "Callsign", fallback="N0CALL").strip(),
+        "dmrId": _get_int(parser, "General", "Id", 1234567),
+        "duplex": _get_bool(parser, "General", "Duplex", False),
+        "timeout": _get_int(parser, "General", "Timeout", 180),
+        "rfModeHang": _get_int(parser, "General", "RFModeHang", 10),
+        "rxFrequency": _get_int(parser, "Info", "RXFrequency", 438800000),
+        "txFrequency": _get_int(parser, "Info", "TXFrequency", 438800000),
+        "power": _get_int(parser, "Info", "Power", 1),
+        "latitude": _get_float(parser, "Info", "Latitude", 0.0),
+        "longitude": _get_float(parser, "Info", "Longitude", 0.0),
+        "height": _get_int(parser, "Info", "Height", 0),
+        "location": parser.get("Info", "Location", fallback="").strip(),
+        "description": parser.get("Info", "Description", fallback="").strip(),
+        "dmrColorCode": _get_int(parser, "DMR", "ColorCode", 1),
+        "modes": {
+            "dmr": _get_bool(parser, "DMR", "Enable", True),
+            "ysf": _get_bool(parser, "System Fusion", "Enable", False),
+            "dstar": _get_bool(parser, "D-Star", "Enable", False),
+            "nxdn": _get_bool(parser, "NXDN", "Enable", False),
+            "p25": _get_bool(parser, "P25", "Enable", False),
+            "dmrNetwork": _get_bool(parser, "DMR Network", "Enable", True),
+            "ysfNetwork": _get_bool(parser, "System Fusion Network", "Enable", False),
+            "dstarNetwork": _get_bool(parser, "D-Star Network", "Enable", False),
+            "nxdnNetwork": _get_bool(parser, "NXDN Network", "Enable", False),
+            "p25Network": _get_bool(parser, "P25 Network", "Enable", False),
+        },
+        "modem": {
+            "protocol": parser.get("Modem", "Protocol", fallback="uart").strip().lower(),
+            "uartPort": parser.get("Modem", "UARTPort", fallback="/dev/ttyACM0").strip(),
+            "uartSpeed": _get_int(parser, "Modem", "UARTSpeed", 115200),
+            "rxInvert": _get_bool(parser, "Modem", "RXInvert", False),
+            "txInvert": _get_bool(parser, "Modem", "TXInvert", False),
+            "pttInvert": _get_bool(parser, "Modem", "PTTInvert", False),
+            "txDelay": _get_int(parser, "Modem", "TXDelay", 100),
+            "rxOffset": _get_int(parser, "Modem", "RXOffset", 0),
+            "txOffset": _get_int(parser, "Modem", "TXOffset", 0),
+            "dmrDelay": _get_int(parser, "Modem", "DMRDelay", 0),
+            "rxLevel": _get_int(parser, "Modem", "RXLevel", 50),
+            "txLevel": _get_int(parser, "Modem", "TXLevel", 50),
+            "rfLevel": _get_int(parser, "Modem", "RFLevel", 100),
+        },
+        "dmrNetwork": {
+            "type": dmr_net_type,
+            "remoteAddress": parser.get("DMR Network", "RemoteAddress", fallback="3102.master.brandmeister.network").strip(),
+            "remotePort": _get_int(parser, "DMR Network", "RemotePort", 62031),
+            "localPort": _get_int(parser, "DMR Network", "LocalPort", 62032),
+            "jitter": _get_int(parser, "DMR Network", "Jitter", 360),
+            "slot1": _get_bool(parser, "DMR Network", "Slot1", True),
+            "slot2": _get_bool(parser, "DMR Network", "Slot2", True),
+            "hasPassword": bool(existing_pw),
+        },
+        "rawIni": _mask_ini_secrets(raw_text),
+    }
+
+
+def write_config_preserving_comments(payload: MmdvmConfigPayload) -> None:
+    """Update target INI keys in-place while preserving existing comments and untouched sections."""
+    dmr_net_updates: dict[str, str] = {
+        "Enable": "1" if payload.modes.dmrNetwork else "0",
+        "Type": payload.dmrNetwork.type,
+        "RemoteAddress": payload.dmrNetwork.remoteAddress,
+        "RemotePort": str(payload.dmrNetwork.remotePort),
+        "LocalPort": str(payload.dmrNetwork.localPort),
+        "Jitter": str(payload.dmrNetwork.jitter),
+        "Slot1": "1" if payload.dmrNetwork.slot1 else "0",
+        "Slot2": "1" if payload.dmrNetwork.slot2 else "0",
+    }
+    if payload.dmrNetwork.clearPassword:
+        dmr_net_updates["Password"] = ""
+    elif payload.dmrNetwork.password:
+        dmr_net_updates["Password"] = payload.dmrNetwork.password
+
+    updates: dict[str, dict[str, str]] = {
+        "General": {
+            "Callsign": payload.callsign,
+            "Id": str(payload.dmrId),
+            "Duplex": "1" if payload.duplex else "0",
+            "Timeout": str(payload.timeout),
+            "RFModeHang": str(payload.rfModeHang),
+        },
+        "Info": {
+            "RXFrequency": str(payload.rxFrequency),
+            "TXFrequency": str(payload.txFrequency),
+            "Power": str(payload.power),
+            "Latitude": f"{payload.latitude:.4f}",
+            "Longitude": f"{payload.longitude:.4f}",
+            "Height": str(payload.height),
+            "Location": payload.location,
+            "Description": payload.description,
+        },
+        "Modem": {
+            "Protocol": payload.modem.protocol,
+            "UARTPort": payload.modem.uartPort,
+            "UARTSpeed": str(payload.modem.uartSpeed),
+            "RXInvert": "1" if payload.modem.rxInvert else "0",
+            "TXInvert": "1" if payload.modem.txInvert else "0",
+            "PTTInvert": "1" if payload.modem.pttInvert else "0",
+            "TXDelay": str(payload.modem.txDelay),
+            "RXOffset": str(payload.modem.rxOffset),
+            "TXOffset": str(payload.modem.txOffset),
+            "DMRDelay": str(payload.modem.dmrDelay),
+            "RXLevel": str(payload.modem.rxLevel),
+            "TXLevel": str(payload.modem.txLevel),
+            "RFLevel": str(payload.modem.rfLevel),
+        },
+        "DMR": {
+            "Enable": "1" if payload.modes.dmr else "0",
+            "ColorCode": str(payload.dmrColorCode),
+        },
+        "System Fusion": {"Enable": "1" if payload.modes.ysf else "0"},
+        "D-Star": {"Enable": "1" if payload.modes.dstar else "0"},
+        "NXDN": {"Enable": "1" if payload.modes.nxdn else "0"},
+        "P25": {"Enable": "1" if payload.modes.p25 else "0"},
+        "DMR Network": dmr_net_updates,
+        "System Fusion Network": {"Enable": "1" if payload.modes.ysfNetwork else "0"},
+        "D-Star Network": {"Enable": "1" if payload.modes.dstarNetwork else "0"},
+        "NXDN Network": {"Enable": "1" if payload.modes.nxdnNetwork else "0"},
+        "P25 Network": {"Enable": "1" if payload.modes.p25Network else "0"},
+    }
+
+    lines = MMDVM_INI_PATH.read_text(encoding="utf-8").splitlines()
+    current_section: Optional[str] = None
+    applied: dict[str, set[str]] = {sec: set() for sec in updates}
+    output: list[str] = []
+
+    def flush_missing(section_name: Optional[str]) -> None:
+        if section_name and section_name in updates:
+            for k, v in updates[section_name].items():
+                if k not in applied[section_name]:
+                    output.append(f"{k}={v}")
+                    applied[section_name].add(k)
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            flush_missing(current_section)
+            current_section = stripped[1:-1].strip()
+            output.append(line)
+            continue
+
+        if current_section in updates and "=" in line and not stripped.startswith(("#", ";")):
+            key = line.split("=", 1)[0].strip()
+            if key in updates[current_section]:
+                output.append(f"{key}={updates[current_section][key]}")
+                applied[current_section].add(key)
+                continue
+
+        output.append(line)
+
+    flush_missing(current_section)
+
+    for sec, kv in updates.items():
+        if not applied[sec]:
+            output.append("")
+            output.append(f"[{sec}]")
+            for k, v in kv.items():
+                output.append(f"{k}={v}")
+
+    MMDVM_INI_PATH.write_text("\n".join(output) + "\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Log File Helpers & Mock Traffic Generator
+# ---------------------------------------------------------------------------
+def get_today_log_path() -> Path:
+    MMDVM_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return MMDVM_LOG_DIR / f"MMDVM-{today}.log"
+
+
+def format_mmdvm_timestamp(dt: Optional[datetime] = None) -> str:
+    now = dt or datetime.now(timezone.utc)
+    return now.strftime("%Y-%m-%d %H:%M:%S.") + f"{now.microsecond // 1000:03d}"
+
+
+def append_log_line(line: str) -> None:
+    log_path = get_today_log_path()
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def emit_mock_qso_lines() -> list[str]:
+    """Generate a realistic pair of MMDVM log lines (start + end) and append to today's log."""
+    callsign, dmr_id, mode_label, mode_group, target, source = random.choice(MOCK_STATIONS)
+    duration = round(random.uniform(3.2, 24.8), 1)
+    ber = round(random.uniform(0.1, 2.4), 1)
+    loss = 0 if random.random() > 0.2 else random.randint(1, 3)
+    src_str = "RF" if source == "RF" else "network"
+    ts = format_mmdvm_timestamp()
+
+    if mode_group == "DMR":
+        start_line = f"M: {ts} {mode_label}, received {src_str} voice header from {callsign} ({dmr_id}) to {target}"
+        loss_part = f", {loss}% packet loss" if src_str == "network" else ""
+        end_line = f"M: {ts} {mode_label}, received {src_str} end of voice transmission from {callsign} ({dmr_id}) to {target}, {duration} seconds{loss_part}, BER: {ber}%"
+    elif mode_group == "YSF":
+        start_line = f"M: {ts} YSF, received {src_str} data from {callsign:<10} to {target:<10} at W0DSK"
+        end_line = f"M: {ts} YSF, received {src_str} end of transmission from {callsign:<10} to {target:<10}, {duration} seconds, {loss}% packet loss, BER: {ber}%"
+    elif mode_group == "D-Star":
+        start_line = f"M: {ts} D-Star, received {src_str} header from {callsign:<8}/5100 to CQCQCQ   via {target}"
+        end_line = f"M: {ts} D-Star, received {src_str} end of transmission from {callsign:<8}/5100 to {target}, {duration} seconds, {loss}% packet loss, BER: {ber}%"
+    elif mode_group == "P25":
+        start_line = f"M: {ts} P25, received {src_str} transmission from {callsign} to {target}"
+        end_line = f"M: {ts} P25, received {src_str} end of transmission from {callsign} to {target}, {duration} seconds, {loss}% packet loss, BER: {ber}%"
+    else:
+        start_line = f"M: {ts} NXDN, received {src_str} voice header from {callsign} to {target}"
+        end_line = f"M: {ts} NXDN, received {src_str} end of voice transmission from {callsign} to {target}, {duration} seconds, {loss}% packet loss, BER: {ber}%"
+
+    append_log_line(start_line)
+    append_log_line(end_line)
+    return [start_line, end_line]
+
+
+def read_recent_entries(limit: int = 100) -> tuple[list[dict], list[str], Optional[dict]]:
+    log_path = get_today_log_path()
+    if not log_path.exists():
+        return [], [], None
+
+    raw_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    entries: list[dict] = []
+    active: Optional[dict] = None
+
+    for line in raw_lines[-800:]:
+        parsed = parse_mmdvm_line(line)
+        if not parsed:
+            continue
+        if parsed.status == "transmitting":
+            active = parsed.to_dict()
+        else:
+            entries.append(parsed.to_dict())
+            if active and active["callsign"] == parsed.callsign:
+                active = None
+
+    entries.reverse()
+    return entries[:limit], raw_lines[-150:], active
+
+
+# ---------------------------------------------------------------------------
+# Process Control (supervisorctl — no systemd or sudo)
+# ---------------------------------------------------------------------------
+def get_service_status() -> dict:
+    if MOCK_MODE:
+        uptime_secs = int((datetime.now(timezone.utc) - state.mock_started_at).total_seconds()) if state.mock_running else 0
+        return {
+            "program": SUPERVISOR_PROGRAM,
+            "state": "RUNNING" if state.mock_running else "STOPPED",
+            "running": state.mock_running,
+            "uptimeSeconds": uptime_secs,
+            "mockMode": True,
+            "logFile": str(get_today_log_path()),
+            "iniPath": str(MMDVM_INI_PATH),
+            "activeTransmission": state.active_transmission,
+        }
+
+    try:
+        proc = subprocess.run(
+            ["supervisorctl", "status", SUPERVISOR_PROGRAM],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            shell=False,
+        )
+        output = (proc.stdout or proc.stderr).strip()
+        running = "RUNNING" in output.upper()
+        status_label = "RUNNING" if running else ("STOPPED" if "STOPPED" in output.upper() else "UNKNOWN")
+        return {
+            "program": SUPERVISOR_PROGRAM,
+            "state": status_label,
+            "running": running,
+            "rawStatus": output,
+            "mockMode": False,
+            "logFile": str(get_today_log_path()),
+            "iniPath": str(MMDVM_INI_PATH),
+            "activeTransmission": state.active_transmission,
+        }
+    except FileNotFoundError:
+        return {
+            "program": SUPERVISOR_PROGRAM,
+            "state": "UNAVAILABLE",
+            "running": False,
+            "rawStatus": "supervisorctl binary not found (enable MOCK_MODE=true for local testing)",
+            "mockMode": False,
+            "logFile": str(get_today_log_path()),
+            "iniPath": str(MMDVM_INI_PATH),
+            "activeTransmission": None,
+        }
+
+
+def run_supervisor_action(action: Literal["start", "stop", "restart"]) -> dict:
+    if action not in ALLOWED_ACTIONS:
+        raise HTTPException(status_code=400, detail="Unsupported service action")
+
+    if MOCK_MODE:
+        ts = format_mmdvm_timestamp()
+        if action == "start":
+            state.mock_running = True
+            state.mock_started_at = datetime.now(timezone.utc)
+            append_log_line(f"I: {ts} MMDVMHost-DockStar started via supervisorctl (MOCK_MODE)")
+        elif action == "stop":
+            state.mock_running = False
+            state.active_transmission = None
+            append_log_line(f"I: {ts} MMDVMHost-DockStar stopped via supervisorctl (MOCK_MODE)")
+        elif action == "restart":
+            state.mock_running = True
+            state.mock_started_at = datetime.now(timezone.utc)
+            state.active_transmission = None
+            append_log_line(f"I: {ts} MMDVMHost-DockStar restarted via supervisorctl (MOCK_MODE)")
+        return {"ok": True, "action": action, "status": get_service_status()}
+
+    try:
+        proc = subprocess.run(
+            ["supervisorctl", action, SUPERVISOR_PROGRAM],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            shell=False,
+        )
+        if proc.returncode != 0:
+            raise HTTPException(status_code=500, detail=(proc.stderr or proc.stdout).strip())
+        return {
+            "ok": True,
+            "action": action,
+            "output": proc.stdout.strip(),
+            "status": get_service_status(),
+        }
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=503, detail="supervisorctl is not available in this container") from exc
+
+
+# ---------------------------------------------------------------------------
+# Background Mock Generator Lifecycle
+# ---------------------------------------------------------------------------
+async def _mock_traffic_loop() -> None:
+    while True:
+        await asyncio.sleep(random.uniform(7.0, 14.0))
+        if state.mock_running:
+            emit_mock_qso_lines()
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    log_path = get_today_log_path()
+    if MOCK_MODE:
+        if not log_path.exists() or log_path.stat().st_size == 0:
+            ts = format_mmdvm_timestamp()
+            append_log_line(f"I: {ts} Starting MMDVMHost-20260401_DockStar (MOCK_MODE=true)")
+            for _ in range(5):
+                emit_mock_qso_lines()
+        state.mock_task = asyncio.create_task(_mock_traffic_loop())
+
+
+@app.on_event("shutdown")
+async def on_shutdown() -> None:
+    if state.mock_task:
+        state.mock_task.cancel()
+
+
+# ---------------------------------------------------------------------------
+# REST & SSE API Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/api/status")
+async def api_status():
+    return get_service_status()
+
+
+@app.get("/api/logs/recent")
+async def api_logs_recent(limit: int = 100):
+    clamped = max(1, min(limit, 250))
+    entries, raw_lines, active = read_recent_entries(clamped)
+    state.active_transmission = active
+    return {
+        "entries": entries,
+        "rawLines": raw_lines,
+        "activeTransmission": active,
+        "logFile": str(get_today_log_path()),
+    }
+
+
+@app.get("/api/logs/stream")
+async def api_logs_stream(request: Request):
+    """Server-Sent Events stream tailing today's MMDVM-YYYY-MM-DD.log file in real time."""
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        log_path = get_today_log_path()
+        entries, raw_lines, active = read_recent_entries(100)
+        init_payload = {
+            "type": "snapshot",
+            "entries": entries,
+            "rawLines": raw_lines,
+            "activeTransmission": active,
+            "status": get_service_status(),
+        }
+        yield f"data: {json.dumps(init_payload)}\n\n"
+
+        position = log_path.stat().st_size if log_path.exists() else 0
+        current_path = log_path
+        heartbeat_counter = 0
+
+        while not await request.is_disconnected():
+            today_path = get_today_log_path()
+            if today_path != current_path:
+                current_path = today_path
+                position = 0
+
+            if current_path.exists():
+                size = current_path.stat().st_size
+                if size < position:
+                    position = 0
+                if size > position:
+                    with current_path.open("r", encoding="utf-8", errors="replace") as fh:
+                        fh.seek(position)
+                        chunk = fh.read()
+                        position = fh.tell()
+
+                    for line in chunk.splitlines():
+                        if not line.strip():
+                            continue
+                        parsed = parse_mmdvm_line(line)
+                        if parsed:
+                            if parsed.status == "transmitting":
+                                state.active_transmission = parsed.to_dict()
+                            elif state.active_transmission and state.active_transmission["callsign"] == parsed.callsign:
+                                state.active_transmission = None
+                        payload = {
+                            "type": "line",
+                            "rawLine": line,
+                            "entry": parsed.to_dict() if parsed else None,
+                            "activeTransmission": state.active_transmission,
+                        }
+                        yield f"data: {json.dumps(payload)}\n\n"
+
+            heartbeat_counter += 1
+            if heartbeat_counter >= 15:
+                heartbeat_counter = 0
+                yield f"data: {json.dumps({'type': 'heartbeat', 'status': get_service_status()})}\n\n"
+
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/config")
+async def api_get_config():
+    return read_config_dict()
+
+
+@app.put("/api/config")
+async def api_update_config(payload: MmdvmConfigPayload):
+    write_config_preserving_comments(payload)
+    return {"ok": True, "config": read_config_dict()}
+
+
+@app.post("/api/service/{action}")
+async def api_service_control(action: Literal["start", "stop", "restart"]):
+    return run_supervisor_action(action)
+
+
+# ---------------------------------------------------------------------------
+# Cross-Mode Bridges (YSF2DMR, DMR2YSF, YSF2P25, YSF2NXDN, DMR2NXDN)
+# ---------------------------------------------------------------------------
+class Ysf2DmrPayload(BaseModel):
+    enable: bool = False
+    startupDstId: int = Field(91, ge=1, le=16777215)
+    startupPC: bool = False
+    dmrNetworkAddress: str = Field("3102.master.brandmeister.network", min_length=1, max_length=128)
+    dmrNetworkPort: int = Field(62031, ge=1, le=65535)
+    dmrNetworkLocal: int = Field(62036, ge=1, le=65535)
+    enableWiresX: bool = True
+    dropDynamicGroups: bool = True
+    dmrPassword: Optional[str] = Field(default=None, max_length=128)
+    clearPassword: bool = False
+
+    @field_validator("dmrNetworkAddress")
+    @classmethod
+    def validate_addr(cls, v: str) -> str:
+        cleaned = v.replace("\r", "").replace("\n", "").strip()
+        if not HOST_RE.match(cleaned):
+            raise ValueError("YSF2DMR DMR Network address must be a valid hostname or IPv4 address.")
+        return cleaned
+
+    @field_validator("dmrPassword")
+    @classmethod
+    def sanitize_pw(cls, v: Optional[str]) -> Optional[str]:
+        return None if v is None else v.replace("\r", "").replace("\n", "")
+
+
+class Dmr2YsfPayload(BaseModel):
+    enable: bool = False
+    defaultTG: int = Field(70001, ge=1, le=16777215)
+    ysfStartupHost: str = Field("US-AmericaLink", max_length=64)
+    ysfNetworkAddress: str = Field("americalink.ysfreflector.de", min_length=1, max_length=128)
+    ysfNetworkPort: int = Field(42000, ge=1, le=65535)
+    ysfLocalPort: int = Field(42013, ge=1, le=65535)
+
+    @field_validator("ysfStartupHost")
+    @classmethod
+    def sanitize_host_name(cls, v: str) -> str:
+        return v.replace("\r", "").replace("\n", "").strip()
+
+    @field_validator("ysfNetworkAddress")
+    @classmethod
+    def validate_addr(cls, v: str) -> str:
+        cleaned = v.replace("\r", "").replace("\n", "").strip()
+        if not HOST_RE.match(cleaned):
+            raise ValueError("DMR2YSF network address must be a valid hostname or IPv4 address.")
+        return cleaned
+
+
+class Ysf2P25Payload(BaseModel):
+    enable: bool = False
+    startupDstId: int = Field(10200, ge=1, le=65535)
+    p25NetworkAddress: str = Field("127.0.0.1", min_length=1, max_length=128)
+    p25NetworkPort: int = Field(42020, ge=1, le=65535)
+    p25LocalPort: int = Field(42014, ge=1, le=65535)
+
+    @field_validator("p25NetworkAddress")
+    @classmethod
+    def validate_addr(cls, v: str) -> str:
+        cleaned = v.replace("\r", "").replace("\n", "").strip()
+        if not HOST_RE.match(cleaned):
+            raise ValueError("YSF2P25 network address must be a valid hostname or IPv4 address.")
+        return cleaned
+
+
+class Ysf2NxdnPayload(BaseModel):
+    enable: bool = False
+    startupDstId: int = Field(65000, ge=1, le=65535)
+    nxdnNetworkAddress: str = Field("127.0.0.1", min_length=1, max_length=128)
+    nxdnNetworkPort: int = Field(14021, ge=1, le=65535)
+    nxdnLocalPort: int = Field(42015, ge=1, le=65535)
+
+    @field_validator("nxdnNetworkAddress")
+    @classmethod
+    def validate_addr(cls, v: str) -> str:
+        cleaned = v.replace("\r", "").replace("\n", "").strip()
+        if not HOST_RE.match(cleaned):
+            raise ValueError("YSF2NXDN network address must be a valid hostname or IPv4 address.")
+        return cleaned
+
+
+class Dmr2NxdnPayload(BaseModel):
+    enable: bool = False
+    defaultTG: int = Field(65000, ge=1, le=16777215)
+    startupDstId: int = Field(65000, ge=1, le=65535)
+    nxdnNetworkAddress: str = Field("127.0.0.1", min_length=1, max_length=128)
+    nxdnNetworkPort: int = Field(14021, ge=1, le=65535)
+    nxdnLocalPort: int = Field(14022, ge=1, le=65535)
+
+    @field_validator("nxdnNetworkAddress")
+    @classmethod
+    def validate_addr(cls, v: str) -> str:
+        cleaned = v.replace("\r", "").replace("\n", "").strip()
+        if not HOST_RE.match(cleaned):
+            raise ValueError("DMR2NXDN network address must be a valid hostname or IPv4 address.")
+        return cleaned
+
+
+class CrossModePayload(BaseModel):
+    ysf2dmr: Ysf2DmrPayload
+    dmr2ysf: Dmr2YsfPayload
+    ysf2p25: Ysf2P25Payload
+    ysf2nxdn: Ysf2NxdnPayload
+    dmr2nxdn: Dmr2NxdnPayload
+    syncServices: bool = False
+
+
+def _get_bridge_status(bridge: str) -> dict:
+    if MOCK_MODE:
+        running = bool(state.mock_bridges.get(bridge, False))
+        return {"program": bridge, "running": running, "state": "RUNNING" if running else "STOPPED"}
+    try:
+        proc = subprocess.run(
+            ["supervisorctl", "status", bridge],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            shell=False,
+        )
+        out = (proc.stdout or proc.stderr).upper()
+        running = "RUNNING" in out
+        label = "RUNNING" if running else ("STOPPED" if "STOPPED" in out else "UNKNOWN")
+        return {"program": bridge, "running": running, "state": label}
+    except FileNotFoundError:
+        return {"program": bridge, "running": False, "state": "UNAVAILABLE"}
+
+
+def _control_bridge_service(bridge: str, action: Literal["start", "stop", "restart"]) -> dict:
+    if bridge not in ALLOWED_BRIDGES:
+        raise HTTPException(status_code=400, detail="Unsupported Cross-Mode bridge")
+    if action not in ALLOWED_ACTIONS:
+        raise HTTPException(status_code=400, detail="Unsupported service action")
+
+    if MOCK_MODE:
+        ts = format_mmdvm_timestamp()
+        if action == "stop":
+            state.mock_bridges[bridge] = False
+        else:
+            state.mock_bridges[bridge] = True
+        append_log_line(f"I: {ts} supervisorctl {action} {bridge}: ok (MOCK_MODE)")
+        return _get_bridge_status(bridge)
+
+    try:
+        proc = subprocess.run(
+            ["supervisorctl", action, bridge],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            shell=False,
+        )
+        if proc.returncode != 0:
+            raise HTTPException(status_code=500, detail=(proc.stderr or proc.stdout).strip())
+        return _get_bridge_status(bridge)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=503, detail="supervisorctl is not available in this container") from exc
+
+
+def read_crossmode_dict() -> dict:
+    if not CROSSMODE_INI_PATH.exists():
+        raise HTTPException(status_code=404, detail=f"CrossMode.ini not found at {CROSSMODE_INI_PATH}")
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    parser.read(CROSSMODE_INI_PATH, encoding="utf-8")
+    raw_text = CROSSMODE_INI_PATH.read_text(encoding="utf-8")
+    existing_pw = parser.get("YSF2DMR", "DMRPassword", fallback="").strip()
+
+    return {
+        "iniPath": str(CROSSMODE_INI_PATH),
+        "ysf2dmr": {
+            "enable": _get_bool(parser, "YSF2DMR", "Enable", False),
+            "startupDstId": _get_int(parser, "YSF2DMR", "StartupDstId", 91),
+            "startupPC": _get_bool(parser, "YSF2DMR", "StartupPC", False),
+            "dmrNetworkAddress": parser.get("YSF2DMR", "DMRNetworkAddress", fallback="3102.master.brandmeister.network").strip(),
+            "dmrNetworkPort": _get_int(parser, "YSF2DMR", "DMRNetworkPort", 62031),
+            "dmrNetworkLocal": _get_int(parser, "YSF2DMR", "DMRNetworkLocal", 62036),
+            "enableWiresX": _get_bool(parser, "YSF2DMR", "EnableWiresX", True),
+            "dropDynamicGroups": _get_bool(parser, "YSF2DMR", "DropDynamicGroups", True),
+            "hasPassword": bool(existing_pw),
+        },
+        "dmr2ysf": {
+            "enable": _get_bool(parser, "DMR2YSF", "Enable", False),
+            "defaultTG": _get_int(parser, "DMR2YSF", "DefaultTG", 70001),
+            "ysfStartupHost": parser.get("DMR2YSF", "YSFStartupHost", fallback="US-AmericaLink").strip(),
+            "ysfNetworkAddress": parser.get("DMR2YSF", "YSFNetworkAddress", fallback="americalink.ysfreflector.de").strip(),
+            "ysfNetworkPort": _get_int(parser, "DMR2YSF", "YSFNetworkPort", 42000),
+            "ysfLocalPort": _get_int(parser, "DMR2YSF", "YSFLocalPort", 42013),
+        },
+        "ysf2p25": {
+            "enable": _get_bool(parser, "YSF2P25", "Enable", False),
+            "startupDstId": _get_int(parser, "YSF2P25", "StartupDstId", 10200),
+            "p25NetworkAddress": parser.get("YSF2P25", "P25NetworkAddress", fallback="127.0.0.1").strip(),
+            "p25NetworkPort": _get_int(parser, "YSF2P25", "P25NetworkPort", 42020),
+            "p25LocalPort": _get_int(parser, "YSF2P25", "P25LocalPort", 42014),
+        },
+        "ysf2nxdn": {
+            "enable": _get_bool(parser, "YSF2NXDN", "Enable", False),
+            "startupDstId": _get_int(parser, "YSF2NXDN", "StartupDstId", 65000),
+            "nxdnNetworkAddress": parser.get("YSF2NXDN", "NXDNNetworkAddress", fallback="127.0.0.1").strip(),
+            "nxdnNetworkPort": _get_int(parser, "YSF2NXDN", "NXDNNetworkPort", 14021),
+            "nxdnLocalPort": _get_int(parser, "YSF2NXDN", "NXDNLocalPort", 42015),
+        },
+        "dmr2nxdn": {
+            "enable": _get_bool(parser, "DMR2NXDN", "Enable", False),
+            "defaultTG": _get_int(parser, "DMR2NXDN", "DefaultTG", 65000),
+            "startupDstId": _get_int(parser, "DMR2NXDN", "StartupDstId", 65000),
+            "nxdnNetworkAddress": parser.get("DMR2NXDN", "NXDNNetworkAddress", fallback="127.0.0.1").strip(),
+            "nxdnNetworkPort": _get_int(parser, "DMR2NXDN", "NXDNNetworkPort", 14021),
+            "nxdnLocalPort": _get_int(parser, "DMR2NXDN", "NXDNLocalPort", 14022),
+        },
+        "processes": {b: _get_bridge_status(b) for b in ALLOWED_BRIDGES},
+        "rawIni": _mask_ini_secrets(raw_text),
+    }
+
+
+def write_crossmode_preserving_comments(payload: CrossModePayload) -> None:
+    ysf2dmr_updates: dict[str, str] = {
+        "Enable": "1" if payload.ysf2dmr.enable else "0",
+        "StartupDstId": str(payload.ysf2dmr.startupDstId),
+        "StartupPC": "1" if payload.ysf2dmr.startupPC else "0",
+        "DMRNetworkAddress": payload.ysf2dmr.dmrNetworkAddress,
+        "DMRNetworkPort": str(payload.ysf2dmr.dmrNetworkPort),
+        "DMRNetworkLocal": str(payload.ysf2dmr.dmrNetworkLocal),
+        "EnableWiresX": "1" if payload.ysf2dmr.enableWiresX else "0",
+        "DropDynamicGroups": "1" if payload.ysf2dmr.dropDynamicGroups else "0",
+    }
+    if payload.ysf2dmr.clearPassword:
+        ysf2dmr_updates["DMRPassword"] = ""
+    elif payload.ysf2dmr.dmrPassword:
+        ysf2dmr_updates["DMRPassword"] = payload.ysf2dmr.dmrPassword
+
+    updates: dict[str, dict[str, str]] = {
+        "YSF2DMR": ysf2dmr_updates,
+        "DMR2YSF": {
+            "Enable": "1" if payload.dmr2ysf.enable else "0",
+            "DefaultTG": str(payload.dmr2ysf.defaultTG),
+            "YSFStartupHost": payload.dmr2ysf.ysfStartupHost,
+            "YSFNetworkAddress": payload.dmr2ysf.ysfNetworkAddress,
+            "YSFNetworkPort": str(payload.dmr2ysf.ysfNetworkPort),
+            "YSFLocalPort": str(payload.dmr2ysf.ysfLocalPort),
+        },
+        "YSF2P25": {
+            "Enable": "1" if payload.ysf2p25.enable else "0",
+            "StartupDstId": str(payload.ysf2p25.startupDstId),
+            "P25NetworkAddress": payload.ysf2p25.p25NetworkAddress,
+            "P25NetworkPort": str(payload.ysf2p25.p25NetworkPort),
+            "P25LocalPort": str(payload.ysf2p25.p25LocalPort),
+        },
+        "YSF2NXDN": {
+            "Enable": "1" if payload.ysf2nxdn.enable else "0",
+            "StartupDstId": str(payload.ysf2nxdn.startupDstId),
+            "NXDNNetworkAddress": payload.ysf2nxdn.nxdnNetworkAddress,
+            "NXDNNetworkPort": str(payload.ysf2nxdn.nxdnNetworkPort),
+            "NXDNLocalPort": str(payload.ysf2nxdn.nxdnLocalPort),
+        },
+        "DMR2NXDN": {
+            "Enable": "1" if payload.dmr2nxdn.enable else "0",
+            "DefaultTG": str(payload.dmr2nxdn.defaultTG),
+            "StartupDstId": str(payload.dmr2nxdn.startupDstId),
+            "NXDNNetworkAddress": payload.dmr2nxdn.nxdnNetworkAddress,
+            "NXDNNetworkPort": str(payload.dmr2nxdn.nxdnNetworkPort),
+            "NXDNLocalPort": str(payload.dmr2nxdn.nxdnLocalPort),
+        },
+    }
+
+    lines = CROSSMODE_INI_PATH.read_text(encoding="utf-8").splitlines()
+    current_section: Optional[str] = None
+    applied: dict[str, set[str]] = {sec: set() for sec in updates}
+    output: list[str] = []
+
+    def flush_missing(section_name: Optional[str]) -> None:
+        if section_name and section_name in updates:
+            for k, v in updates[section_name].items():
+                if k not in applied[section_name]:
+                    output.append(f"{k}={v}")
+                    applied[section_name].add(k)
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            flush_missing(current_section)
+            current_section = stripped[1:-1].strip()
+            output.append(line)
+            continue
+        if current_section in updates and "=" in line and not stripped.startswith(("#", ";")):
+            key = line.split("=", 1)[0].strip()
+            if key in updates[current_section]:
+                output.append(f"{key}={updates[current_section][key]}")
+                applied[current_section].add(key)
+                continue
+        output.append(line)
+
+    flush_missing(current_section)
+    CROSSMODE_INI_PATH.write_text("\n".join(output) + "\n", encoding="utf-8")
+
+
+@app.get("/api/crossmode")
+async def api_get_crossmode():
+    return read_crossmode_dict()
+
+
+@app.put("/api/crossmode")
+async def api_update_crossmode(payload: CrossModePayload):
+    write_crossmode_preserving_comments(payload)
+    if payload.syncServices:
+        desired = {
+            "ysf2dmr": payload.ysf2dmr.enable,
+            "dmr2ysf": payload.dmr2ysf.enable,
+            "ysf2p25": payload.ysf2p25.enable,
+            "ysf2nxdn": payload.ysf2nxdn.enable,
+            "dmr2nxdn": payload.dmr2nxdn.enable,
+        }
+        for bridge, should_run in desired.items():
+            _control_bridge_service(bridge, "restart" if should_run else "stop")
+    return {"ok": True, "crossmode": read_crossmode_dict()}
+
+
+@app.post("/api/crossmode/{bridge}/{action}")
+async def api_crossmode_service(
+    bridge: Literal["ysf2dmr", "dmr2ysf", "ysf2p25", "ysf2nxdn", "dmr2nxdn"],
+    action: Literal["start", "stop", "restart"],
+):
+    status = _control_bridge_service(bridge, action)
+    return {"ok": True, "bridge": bridge, "action": action, "process": status, "crossmode": read_crossmode_dict()}
+
+
+@app.post("/api/mock/simulate")
+async def api_mock_simulate():
+    if not MOCK_MODE:
+        raise HTTPException(status_code=403, detail="Simulation endpoint requires MOCK_MODE=true")
+    if not state.mock_running:
+        raise HTTPException(status_code=409, detail="MMDVMHost is stopped; start the service first")
+    lines = emit_mock_qso_lines()
+    return {"ok": True, "lines": lines}
+
+
+# Serve compiled frontend when running inside Docker
+if STATIC_DIR.exists():
+    assets_dir = STATIC_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+    @app.get("/{full_path:path}")
+    async def serve_spa(full_path: str):
+        if full_path.startswith("api/"):
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+        candidate = (STATIC_DIR / full_path).resolve()
+        if str(candidate).startswith(str(STATIC_DIR) + os.sep) and candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(STATIC_DIR / "index.html")

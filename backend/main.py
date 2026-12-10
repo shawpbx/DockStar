@@ -35,6 +35,7 @@ MOCK_MODE = os.getenv("MOCK_MODE", "true").lower() in {"1", "true", "yes", "on"}
 MMDVM_INI_PATH = Path(os.getenv("MMDVM_INI_PATH", "./config/MMDVM.ini")).resolve()
 CROSSMODE_INI_PATH = Path(os.getenv("CROSSMODE_INI_PATH", "./config/CrossMode.ini")).resolve()
 MMDVM_LOG_DIR = Path(os.getenv("MMDVM_LOG_DIR", "./logs")).resolve()
+MMDVM_STDOUT_LOG = Path(os.getenv("MMDVM_STDOUT_LOG", "/var/log/supervisor/mmdvmhost.out.log"))
 SUPERVISOR_PROGRAM = os.getenv("SUPERVISOR_PROGRAM", "mmdvmhost")
 STATIC_DIR = Path(os.getenv("DOCKSTAR_STATIC_DIR", "./dist")).resolve()
 
@@ -238,8 +239,8 @@ def read_config_dict() -> dict:
         "duplex": _get_bool(parser, "General", "Duplex", False),
         "timeout": _get_int(parser, "General", "Timeout", 180),
         "rfModeHang": _get_int(parser, "General", "RFModeHang", 10),
-        "rxFrequency": _get_int(parser, "Info", "RXFrequency", 430000000),
-        "txFrequency": _get_int(parser, "Info", "TXFrequency", 430000000),
+        "rxFrequency": _get_int(parser, "Modem", "RXFrequency", 0) or _get_int(parser, "Info", "RXFrequency", 430000000),
+        "txFrequency": _get_int(parser, "Modem", "TXFrequency", 0) or _get_int(parser, "Info", "TXFrequency", 430000000),
         "power": _get_int(parser, "Info", "Power", 1),
         "latitude": _get_float(parser, "Info", "Latitude", 0.0),
         "longitude": _get_float(parser, "Info", "Longitude", 0.0),
@@ -327,6 +328,8 @@ def write_config_preserving_comments(payload: MmdvmConfigPayload) -> None:
             "Protocol": payload.modem.protocol,
             "UARTPort": payload.modem.uartPort,
             "UARTSpeed": str(payload.modem.uartSpeed),
+            "RXFrequency": str(payload.rxFrequency),
+            "TXFrequency": str(payload.txFrequency),
             "RXInvert": "1" if payload.modem.rxInvert else "0",
             "TXInvert": "1" if payload.modem.txInvert else "0",
             "PTTInvert": "1" if payload.modem.pttInvert else "0",
@@ -445,7 +448,12 @@ def _sync_gateway_station_identity(payload: MmdvmConfigPayload) -> None:
 def get_today_log_path() -> Path:
     MMDVM_LOG_DIR.mkdir(parents=True, exist_ok=True)
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    return MMDVM_LOG_DIR / f"MMDVM-{today}.log"
+    daily_log = MMDVM_LOG_DIR / f"MMDVM-{today}.log"
+    if daily_log.exists() and daily_log.stat().st_size > 0:
+        return daily_log
+    if MMDVM_STDOUT_LOG.exists() and MMDVM_STDOUT_LOG.stat().st_size > 0:
+        return MMDVM_STDOUT_LOG
+    return daily_log
 
 
 def format_mmdvm_timestamp(dt: Optional[datetime] = None) -> str:

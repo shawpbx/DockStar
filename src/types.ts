@@ -1,6 +1,27 @@
 export type ModeGroup = 'DMR' | 'YSF' | 'D-Star' | 'P25' | 'NXDN';
 
-export type NavTab = 'live' | 'config' | 'crossmode' | 'logs' | 'install';
+export type DigitalModeId = 'dmr' | 'ysf' | 'dstar' | 'p25' | 'nxdn';
+
+export type SetupSubTab = 'config' | 'logs' | 'install';
+
+export type NavTab = 'live' | 'crossmode' | SetupSubTab;
+
+export interface ModeConnectionState {
+  mode: DigitalModeId;
+  label: string;
+  target: string;
+  connected: boolean;
+  slot?: 1 | 2;
+  service: string;
+  serviceRunning: boolean;
+  configFile: string;
+  updatedAt?: string | null;
+}
+
+export interface ConnectionsResponse {
+  modes: Record<DigitalModeId, ModeConnectionState>;
+  mockMode: boolean;
+}
 
 export interface HeardEntry {
   id: string;

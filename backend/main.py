@@ -52,6 +52,9 @@ HOST_RE = re.compile(r"^[a-zA-Z0-9.-]{1,128}$")
 ALLOWED_BAUD_RATES = {9600, 19200, 38400, 57600, 115200, 230400, 460800}
 ALLOWED_ACTIONS = {"start", "stop", "restart"}
 ALLOWED_BRIDGES = ("ysf2dmr", "dmr2ysf", "ysf2p25", "ysf2nxdn", "dmr2nxdn")
+ALLOWED_DIGITAL_MODES = ("dmr", "ysf", "dstar", "p25", "nxdn")
+YSF_ROOM_RE = re.compile(r"^[A-Za-z0-9._ -]{1,32}$")
+DSTAR_REFLECTOR_RE = re.compile(r"^(REF|XRF|DCS|XLX)[0-9]{3}[A-Z]$")
 ALLOWED_SYSTEMD_UNITS = {
     "mmdvmhost.service",
     "ysfgateway.service",
@@ -96,6 +99,7 @@ class RuntimeState:
         self.mock_started_at: datetime = datetime.now(timezone.utc)
         self.active_transmission: Optional[dict] = None
         self.mock_bridges: dict[str, bool] = {b: False for b in ALLOWED_BRIDGES}
+        self.connection_updated_at: dict[str, Optional[str]] = {m: None for m in ALLOWED_DIGITAL_MODES}
 
 
 state = RuntimeState()
@@ -464,15 +468,39 @@ def write_config_preserving_comments(payload: MmdvmConfigPayload) -> None:
     _sync_gateway_station_identity(payload)
 
 
-def _patch_ini_file(ini_path: Path, updates: dict[str, dict[str, str]]) -> None:
+def _patch_ini_file(
+    ini_path: Path,
+    updates: dict[str, dict[str, str]],
+    create_if_missing: bool = False,
+) -> None:
     if not ini_path.is_file():
+        if not create_if_missing:
+            return
+        created: list[str] = []
+        for sec, kv in updates.items():
+            created.append(f"[{sec}]")
+            for k, v in kv.items():
+                created.append(f"{k}={v}")
+            created.append("")
+        ini_path.write_text("\n".join(created), encoding="utf-8")
         return
+
     lines = ini_path.read_text(encoding="utf-8").splitlines()
     current_section: Optional[str] = None
+    applied: dict[str, set[str]] = {sec: set() for sec in updates}
     output: list[str] = []
+
+    def flush_missing(section_name: Optional[str]) -> None:
+        if section_name and section_name in updates:
+            for k, v in updates[section_name].items():
+                if k not in applied[section_name]:
+                    output.append(f"{k}={v}")
+                    applied[section_name].add(k)
+
     for line in lines:
         stripped = line.strip()
         if stripped.startswith("[") and stripped.endswith("]"):
+            flush_missing(current_section)
             current_section = stripped[1:-1].strip()
             output.append(line)
             continue
@@ -480,8 +508,19 @@ def _patch_ini_file(ini_path: Path, updates: dict[str, dict[str, str]]) -> None:
             key = line.split("=", 1)[0].strip()
             if key in updates[current_section]:
                 output.append(f"{key}={updates[current_section][key]}")
+                applied[current_section].add(key)
                 continue
         output.append(line)
+
+    flush_missing(current_section)
+
+    for sec, kv in updates.items():
+        if not applied[sec]:
+            output.append("")
+            output.append(f"[{sec}]")
+            for k, v in kv.items():
+                output.append(f"{k}={v}")
+
     ini_path.write_text("\n".join(output) + "\n", encoding="utf-8")
 
 
@@ -1289,6 +1328,283 @@ async def api_crossmode_service(
 ):
     status = _control_bridge_service(bridge, action)
     return {"ok": True, "bridge": bridge, "action": action, "process": status, "crossmode": read_crossmode_dict()}
+
+
+# ---------------------------------------------------------------------------
+# Digital Mode Talkgroup / Reflector Connections (DMR, YSF, D-Star, P25, NXDN)
+# ---------------------------------------------------------------------------
+class ModeConnectPayload(BaseModel):
+    target: str = Field(..., min_length=1, max_length=64)
+    slot: Optional[Literal[1, 2]] = None
+
+
+class ModeDisconnectPayload(BaseModel):
+    slot: Optional[Literal[1, 2]] = None
+
+
+def _parse_dmr_options_link(options_raw: str) -> Optional[tuple[int, str]]:
+    match = re.search(r"(?:^|;)\s*TS([12])_1=(\d{1,8})\s*(?:;|$)", options_raw, re.IGNORECASE)
+    if not match:
+        return None
+    return (1 if match.group(1) == "1" else 2, match.group(2))
+
+
+def _update_dmr_options_link(existing_options: str, tg: Optional[int], slot: int) -> str:
+    tokens = [
+        t.strip()
+        for t in existing_options.split(";")
+        if t.strip() and not re.match(r"^TS[12]_1=", t.strip(), re.IGNORECASE)
+    ]
+    if tg is not None:
+        tokens.append(f"TS{slot}_1={tg}")
+    return ";".join(tokens) + ";" if tokens else ""
+
+
+def _read_ini_key(ini_path: Path, section: str, key: str) -> str:
+    if not ini_path.is_file():
+        return ""
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    parser.read(ini_path, encoding="utf-8")
+    return parser.get(section, key, fallback="").strip()
+
+
+def _is_unit_running_safe(unit: str) -> bool:
+    if MOCK_MODE:
+        return state.mock_running
+    try:
+        running, _, _, _ = _query_systemd_unit(unit)
+        return running
+    except (FileNotFoundError, HTTPException):
+        return False
+
+
+def _restart_unit_if_available(unit: str) -> None:
+    if MOCK_MODE:
+        return
+    try:
+        _run_systemctl_control("restart", unit)
+    except (FileNotFoundError, HTTPException):
+        pass
+
+
+def read_mode_connections() -> dict:
+    cfg_dir = MMDVM_INI_PATH.parent
+    ysf_ini = cfg_dir / "YSFGateway.ini"
+    p25_ini = cfg_dir / "P25Gateway.ini"
+    nxdn_ini = cfg_dir / "NXDNGateway.ini"
+    dstar_ini = cfg_dir / "DStarReflector.ini"
+
+    dmr_options = _read_ini_key(MMDVM_INI_PATH, "DMR Network", "Options")
+    dmr_link = _parse_dmr_options_link(dmr_options)
+    default_slot = 1 if _read_ini_key(MMDVM_INI_PATH, "General", "Duplex") == "1" else 2
+
+    ysf_target = _read_ini_key(ysf_ini, "Network", "Startup")
+    p25_target = _read_ini_key(p25_ini, "Network", "Startup")
+    nxdn_target = _read_ini_key(nxdn_ini, "Network", "Startup")
+    dstar_target = _read_ini_key(dstar_ini, "Network", "Startup")
+
+    mmdvm_running = _is_unit_running_safe(MMDVM_SERVICE)
+
+    return {
+        "modes": {
+            "dmr": {
+                "mode": "dmr",
+                "label": "DMR",
+                "target": dmr_link[1] if dmr_link else "",
+                "connected": dmr_link is not None,
+                "slot": dmr_link[0] if dmr_link else default_slot,
+                "service": MMDVM_SERVICE,
+                "serviceRunning": mmdvm_running,
+                "configFile": MMDVM_INI_PATH.name,
+                "updatedAt": state.connection_updated_at["dmr"],
+            },
+            "ysf": {
+                "mode": "ysf",
+                "label": "YSF",
+                "target": ysf_target,
+                "connected": bool(ysf_target),
+                "service": "ysfgateway.service",
+                "serviceRunning": _is_unit_running_safe("ysfgateway.service"),
+                "configFile": "YSFGateway.ini",
+                "updatedAt": state.connection_updated_at["ysf"],
+            },
+            "dstar": {
+                "mode": "dstar",
+                "label": "D-Star",
+                "target": dstar_target,
+                "connected": bool(dstar_target),
+                "service": MMDVM_SERVICE,
+                "serviceRunning": mmdvm_running,
+                "configFile": "DStarReflector.ini",
+                "updatedAt": state.connection_updated_at["dstar"],
+            },
+            "p25": {
+                "mode": "p25",
+                "label": "P25",
+                "target": p25_target,
+                "connected": bool(p25_target),
+                "service": "p25gateway.service",
+                "serviceRunning": _is_unit_running_safe("p25gateway.service"),
+                "configFile": "P25Gateway.ini",
+                "updatedAt": state.connection_updated_at["p25"],
+            },
+            "nxdn": {
+                "mode": "nxdn",
+                "label": "NXDN",
+                "target": nxdn_target,
+                "connected": bool(nxdn_target),
+                "service": "nxdngateway.service",
+                "serviceRunning": _is_unit_running_safe("nxdngateway.service"),
+                "configFile": "NXDNGateway.ini",
+                "updatedAt": state.connection_updated_at["nxdn"],
+            },
+        },
+        "mockMode": MOCK_MODE,
+    }
+
+
+def _apply_mode_connection(mode: str, raw_target: Optional[str], slot: Optional[int] = None) -> str:
+    cfg_dir = MMDVM_INI_PATH.parent
+    ts = format_mmdvm_timestamp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    if mode == "dmr":
+        resolved_slot = 1 if slot == 1 else 2
+        existing = _read_ini_key(MMDVM_INI_PATH, "DMR Network", "Options")
+        if raw_target is None:
+            next_opts = _update_dmr_options_link(existing, None, resolved_slot)
+            _patch_ini_file(MMDVM_INI_PATH, {"DMR Network": {"Options": next_opts}})
+            _restart_unit_if_available(MMDVM_SERVICE)
+            state.connection_updated_at["dmr"] = now_iso
+            if MOCK_MODE:
+                append_log_line(f"M: {ts} DMR Slot {resolved_slot}, unlinked static talkgroup (Options cleared)")
+            return "Unlinked DMR static talkgroup."
+
+        cleaned = raw_target.replace("\r", "").replace("\n", "").strip()
+        if not cleaned.isdigit():
+            raise HTTPException(status_code=400, detail="DMR Talkgroup must be a numeric TG ID (1-16777215).")
+        tg_num = int(cleaned)
+        if tg_num < 1 or tg_num > 16777215:
+            raise HTTPException(status_code=400, detail="DMR Talkgroup must be between 1 and 16777215.")
+        next_opts = _update_dmr_options_link(existing, tg_num, resolved_slot)
+        _patch_ini_file(MMDVM_INI_PATH, {"DMR Network": {"Options": next_opts}})
+        _restart_unit_if_available(MMDVM_SERVICE)
+        state.connection_updated_at["dmr"] = now_iso
+        if MOCK_MODE:
+            append_log_line(f"M: {ts} DMR Slot {resolved_slot}, linked static talkgroup TG {tg_num} via MMDVM.ini")
+        return f"Linked DMR Slot {resolved_slot} to TG {tg_num}."
+
+    if mode == "ysf":
+        ysf_ini = cfg_dir / "YSFGateway.ini"
+        if not ysf_ini.is_file():
+            raise HTTPException(status_code=404, detail="YSFGateway.ini not found.")
+        if raw_target is None:
+            _patch_ini_file(ysf_ini, {"Network": {"Startup": ""}})
+            _restart_unit_if_available("ysfgateway.service")
+            state.connection_updated_at["ysf"] = now_iso
+            if MOCK_MODE:
+                append_log_line(f"M: {ts} YSFGateway, unlinked from YSF reflector")
+            return "Unlinked YSF reflector."
+        room = raw_target.replace("\r", "").replace("\n", "").strip()
+        if not YSF_ROOM_RE.match(room):
+            raise HTTPException(
+                status_code=400,
+                detail="YSF room/reflector must be 1-32 characters (letters, digits, spaces, ., _, -).",
+            )
+        _patch_ini_file(ysf_ini, {"Network": {"Startup": room}})
+        _restart_unit_if_available("ysfgateway.service")
+        state.connection_updated_at["ysf"] = now_iso
+        if MOCK_MODE:
+            append_log_line(f"M: {ts} YSFGateway, linked to {room}")
+        return f"Linked YSFGateway to {room}."
+
+    if mode == "dstar":
+        dstar_ini = cfg_dir / "DStarReflector.ini"
+        if raw_target is None:
+            if dstar_ini.is_file():
+                _patch_ini_file(dstar_ini, {"Network": {"Startup": ""}}, create_if_missing=True)
+            state.connection_updated_at["dstar"] = now_iso
+            if MOCK_MODE:
+                append_log_line(f"M: {ts} D-Star, unlinked reflector")
+            return "Unlinked D-Star reflector."
+        reflector = re.sub(r"\s+", "", raw_target.replace("\r", "").replace("\n", "").strip()).upper()
+        if not DSTAR_REFLECTOR_RE.match(reflector):
+            raise HTTPException(
+                status_code=400,
+                detail="D-Star reflector must match REF/XRF/DCS/XLX + 3 digits + module letter (e.g. REF030C).",
+            )
+        _patch_ini_file(dstar_ini, {"Network": {"Startup": reflector}}, create_if_missing=True)
+        state.connection_updated_at["dstar"] = now_iso
+        if MOCK_MODE:
+            append_log_line(f"M: {ts} D-Star, linked to reflector {reflector}")
+        return f"Linked D-Star reflector to {reflector}."
+
+    if mode == "p25":
+        p25_ini = cfg_dir / "P25Gateway.ini"
+        if not p25_ini.is_file():
+            raise HTTPException(status_code=404, detail="P25Gateway.ini not found.")
+        if raw_target is None:
+            _patch_ini_file(p25_ini, {"Network": {"Startup": ""}})
+            _restart_unit_if_available("p25gateway.service")
+            state.connection_updated_at["p25"] = now_iso
+            if MOCK_MODE:
+                append_log_line(f"M: {ts} P25Gateway, unlinked from P25 talkgroup")
+            return "Unlinked P25 talkgroup."
+        cleaned = raw_target.replace("\r", "").replace("\n", "").strip()
+        if not cleaned.isdigit() or not (1 <= int(cleaned) <= 65535):
+            raise HTTPException(status_code=400, detail="P25 Talkgroup must be between 1 and 65535.")
+        tg_num = int(cleaned)
+        _patch_ini_file(p25_ini, {"Network": {"Startup": str(tg_num)}})
+        _restart_unit_if_available("p25gateway.service")
+        state.connection_updated_at["p25"] = now_iso
+        if MOCK_MODE:
+            append_log_line(f"M: {ts} P25Gateway, linked to TG {tg_num}")
+        return f"Linked P25Gateway to TG {tg_num}."
+
+    nxdn_ini = cfg_dir / "NXDNGateway.ini"
+    if not nxdn_ini.is_file():
+        raise HTTPException(status_code=404, detail="NXDNGateway.ini not found.")
+    if raw_target is None:
+        _patch_ini_file(nxdn_ini, {"Network": {"Startup": ""}})
+        _restart_unit_if_available("nxdngateway.service")
+        state.connection_updated_at["nxdn"] = now_iso
+        if MOCK_MODE:
+            append_log_line(f"M: {ts} NXDNGateway, unlinked from NXDN talkgroup")
+        return "Unlinked NXDN talkgroup."
+    cleaned = raw_target.replace("\r", "").replace("\n", "").strip()
+    if not cleaned.isdigit() or not (1 <= int(cleaned) <= 65535):
+        raise HTTPException(status_code=400, detail="NXDN Talkgroup must be between 1 and 65535.")
+    tg_num = int(cleaned)
+    _patch_ini_file(nxdn_ini, {"Network": {"Startup": str(tg_num)}})
+    _restart_unit_if_available("nxdngateway.service")
+    state.connection_updated_at["nxdn"] = now_iso
+    if MOCK_MODE:
+        append_log_line(f"M: {ts} NXDNGateway, linked to TG {tg_num}")
+    return f"Linked NXDNGateway to TG {tg_num}."
+
+
+@app.get("/api/connections")
+async def api_get_connections():
+    return read_mode_connections()
+
+
+@app.post("/api/connections/{mode}")
+async def api_connect_mode(
+    mode: Literal["dmr", "ysf", "dstar", "p25", "nxdn"],
+    payload: ModeConnectPayload,
+):
+    message = _apply_mode_connection(mode, payload.target, payload.slot)
+    return {"ok": True, "message": message, "connections": read_mode_connections()}
+
+
+@app.post("/api/connections/{mode}/disconnect")
+async def api_disconnect_mode(
+    mode: Literal["dmr", "ysf", "dstar", "p25", "nxdn"],
+    payload: Optional[ModeDisconnectPayload] = None,
+):
+    message = _apply_mode_connection(mode, None, payload.slot if payload else None)
+    return {"ok": True, "message": message, "connections": read_mode_connections()}
 
 
 @app.get("/api/project-files")

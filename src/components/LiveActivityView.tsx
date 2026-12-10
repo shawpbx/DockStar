@@ -1,15 +1,107 @@
-import { useMemo, useState } from 'react';
-import { Search } from 'lucide-react';
-import type { HeardEntry, ModeGroup, ServiceStatus } from '../types';
+import { type FormEvent, useEffect, useMemo, useState } from 'react';
+import { Link2, RotateCw, Search, Unlink } from 'lucide-react';
+import type {
+  ConnectionsResponse,
+  DigitalModeId,
+  HeardEntry,
+  MmdvmConfig,
+  ModeGroup,
+  ServiceStatus,
+} from '../types';
 
 interface LiveActivityViewProps {
   entries: HeardEntry[];
   activeTransmission: HeardEntry | null;
   status: ServiceStatus | null;
+  config: MmdvmConfig | null;
+  connections: ConnectionsResponse | null;
+  loadingConnections: boolean;
+  onConnectMode: (mode: DigitalModeId, target: string, slot?: 1 | 2) => Promise<void>;
+  onDisconnectMode: (mode: DigitalModeId, slot?: 1 | 2) => Promise<void>;
+  onOpenConfig: () => void;
   streamState: 'connecting' | 'connected' | 'reconnecting';
   loading: boolean;
   error: string | null;
 }
+
+interface ModeLinkSpec {
+  id: DigitalModeId;
+  label: string;
+  modeGroup: ModeGroup;
+  placeholder: string;
+  targetPrefix: string;
+  presets: Array<{ value: string; label: string }>;
+  inputMode?: 'numeric' | 'text';
+}
+
+const DIGITAL_MODE_SPECS: ModeLinkSpec[] = [
+  {
+    id: 'dmr',
+    label: 'DMR',
+    modeGroup: 'DMR',
+    placeholder: 'Talkgroup (e.g. 3100)',
+    targetPrefix: 'TG ',
+    inputMode: 'numeric',
+    presets: [
+      { value: '91', label: '91 WW' },
+      { value: '93', label: '93 NA' },
+      { value: '3100', label: '3100 USA' },
+      { value: '9990', label: '9990 Parrot' },
+    ],
+  },
+  {
+    id: 'ysf',
+    label: 'YSF',
+    modeGroup: 'YSF',
+    placeholder: 'Reflector / Room (e.g. US-AmericaLink)',
+    targetPrefix: '',
+    inputMode: 'text',
+    presets: [
+      { value: 'US-AmericaLink', label: 'AmericaLink' },
+      { value: 'US-CQ-US', label: 'CQ-US' },
+      { value: 'Parrot', label: 'Parrot' },
+    ],
+  },
+  {
+    id: 'dstar',
+    label: 'D-Star',
+    modeGroup: 'D-Star',
+    placeholder: 'Reflector (e.g. REF030C)',
+    targetPrefix: '',
+    inputMode: 'text',
+    presets: [
+      { value: 'REF001C', label: 'REF001C' },
+      { value: 'REF030C', label: 'REF030C' },
+      { value: 'XRF001C', label: 'XRF001C' },
+    ],
+  },
+  {
+    id: 'p25',
+    label: 'P25',
+    modeGroup: 'P25',
+    placeholder: 'Talkgroup (e.g. 10200)',
+    targetPrefix: 'TG ',
+    inputMode: 'numeric',
+    presets: [
+      { value: '10200', label: '10200 WW' },
+      { value: '10310', label: '10310 USA' },
+      { value: '10100', label: '10100 Parrot' },
+    ],
+  },
+  {
+    id: 'nxdn',
+    label: 'NXDN',
+    modeGroup: 'NXDN',
+    placeholder: 'Talkgroup (e.g. 65000)',
+    targetPrefix: 'TG ',
+    inputMode: 'numeric',
+    presets: [
+      { value: '65000', label: '65000 WW' },
+      { value: '3100', label: '3100 USA' },
+      { value: '10', label: '10 Parrot' },
+    ],
+  },
+];
 
 const MODE_FILTERS: Array<{ id: 'ALL' | ModeGroup; label: string }> = [
   { id: 'ALL', label: 'All Modes' },
@@ -58,12 +150,41 @@ export function LiveActivityView({
   entries,
   activeTransmission,
   status,
+  config,
+  connections,
+  loadingConnections,
+  onConnectMode,
+  onDisconnectMode,
+  onOpenConfig,
   streamState,
   loading,
   error,
 }: LiveActivityViewProps) {
   const [modeFilter, setModeFilter] = useState<'ALL' | ModeGroup>('ALL');
   const [query, setQuery] = useState('');
+  const [draftTargets, setDraftTargets] = useState<Record<DigitalModeId, string>>({
+    dmr: '',
+    ysf: '',
+    dstar: '',
+    p25: '',
+    nxdn: '',
+  });
+  const [dmrSlot, setDmrSlot] = useState<1 | 2>(2);
+  const [busyMode, setBusyMode] = useState<DigitalModeId | null>(null);
+
+  useEffect(() => {
+    if (!connections) return;
+    setDraftTargets((prev) => ({
+      dmr: connections.modes.dmr.target || prev.dmr,
+      ysf: connections.modes.ysf.target || prev.ysf,
+      dstar: connections.modes.dstar.target || prev.dstar,
+      p25: connections.modes.p25.target || prev.p25,
+      nxdn: connections.modes.nxdn.target || prev.nxdn,
+    }));
+    if (connections.modes.dmr.slot) {
+      setDmrSlot(connections.modes.dmr.slot);
+    }
+  }, [connections]);
 
   const filteredEntries = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -87,6 +208,49 @@ export function LiveActivityView({
     const netCount = total - rfCount;
     return { total, avgBer, rfCount, netCount };
   }, [entries]);
+
+  const linkedCount = useMemo(() => {
+    if (!connections) return 0;
+    return DIGITAL_MODE_SPECS.filter((spec) => connections.modes[spec.id]?.connected).length;
+  }, [connections]);
+
+  const isModeEnabledInConfig = (mode: DigitalModeId): boolean => {
+    if (!config) return false;
+    switch (mode) {
+      case 'dmr':
+        return config.modes.dmr;
+      case 'ysf':
+        return config.modes.ysf;
+      case 'dstar':
+        return config.modes.dstar;
+      case 'p25':
+        return config.modes.p25;
+      case 'nxdn':
+        return config.modes.nxdn;
+    }
+  };
+
+  const handleConnectSubmit = async (e: FormEvent, mode: DigitalModeId) => {
+    e.preventDefault();
+    const target = draftTargets[mode].trim();
+    if (!target) return;
+    setBusyMode(mode);
+    try {
+      await onConnectMode(mode, target, mode === 'dmr' ? dmrSlot : undefined);
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const handleDisconnectClick = async (mode: DigitalModeId) => {
+    setBusyMode(mode);
+    try {
+      await onDisconnectMode(mode, mode === 'dmr' ? dmrSlot : undefined);
+      setDraftTargets((prev) => ({ ...prev, [mode]: '' }));
+    } finally {
+      setBusyMode(null);
+    }
+  };
 
   const isRunning = Boolean(status?.running);
 
@@ -188,6 +352,170 @@ export function LiveActivityView({
               {status?.logFile ? status.logFile.split('/').pop() : 'MMDVM.log'}
             </div>
           </div>
+        </div>
+      </section>
+
+      {/* Talkgroup & Reflector Connections for Each Digital Mode */}
+      <section className="border border-[#1F2A3C] bg-[#111722] rounded-lg overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-[#1F2A3C] flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-100">Talkgroup &amp; Reflector Connections</h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Link or unlink a target talkgroup or reflector for each digital voice mode.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap">
+            <span>{loadingConnections ? 'Loading…' : `${linkedCount} of 5 linked`}</span>
+            <span className="text-slate-600" aria-hidden="true">
+              ·
+            </span>
+            <button
+              type="button"
+              onClick={onOpenConfig}
+              className="font-sans text-cyan-400 hover:text-cyan-300 underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 rounded"
+            >
+              Mode Settings
+            </button>
+          </div>
+        </div>
+
+        <div className="divide-y divide-[#1A2434]">
+          {DIGITAL_MODE_SPECS.map((spec) => {
+            const conn = connections?.modes[spec.id];
+            const enabledInConfig = isModeEnabledInConfig(spec.id);
+            const isBusy = busyMode === spec.id;
+            const currentValue = draftTargets[spec.id] ?? '';
+            const isLinked = Boolean(conn?.connected && conn.target);
+
+            return (
+              <form
+                key={spec.id}
+                onSubmit={(e) => void handleConnectSubmit(e, spec.id)}
+                className="px-5 py-3 flex flex-col xl:flex-row xl:items-center gap-3 hover:bg-[#141C2A]/60 transition-colors duration-100"
+              >
+                {/* Column 1: Mode identity & current linked target */}
+                <div className="flex items-center justify-between xl:justify-start gap-4 xl:w-[270px] shrink-0">
+                  <div className="min-w-[84px]">
+                    <div className={`font-mono text-xs font-semibold ${getModeTextClass(spec.modeGroup)}`}>
+                      {spec.label}
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5 whitespace-nowrap">
+                      {enabledInConfig ? 'Mode enabled' : 'Mode off in Setup'}
+                    </div>
+                  </div>
+
+                  <div className="text-right xl:text-left min-w-0">
+                    {isLinked ? (
+                      <div className="flex items-center gap-1.5 font-mono text-xs font-medium text-emerald-300 tabular-nums truncate">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0" aria-hidden="true" />
+                        <span className="truncate">
+                          {spec.targetPrefix}
+                          {conn?.target}
+                          {spec.id === 'dmr' && conn?.slot ? ` · TS${conn.slot}` : ''}
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="text-xs text-slate-500">Not linked</span>
+                    )}
+                    <div className="text-[11px] text-slate-500 font-mono truncate">
+                      {conn?.configFile || '—'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Column 2: Quick preset selectors + target input + DMR slot */}
+                <div className="flex-1 flex flex-col sm:flex-row sm:items-center gap-2 min-w-0">
+                  <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                    {spec.id === 'dmr' && (
+                      <div
+                        role="group"
+                        aria-label="DMR Timeslot"
+                        className="flex items-center p-0.5 bg-[#0D131D] border border-[#1F2A3C] rounded-md shrink-0"
+                      >
+                        {([1, 2] as const).map((slotNum) => (
+                          <button
+                            key={slotNum}
+                            type="button"
+                            onClick={() => setDmrSlot(slotNum)}
+                            className={`px-2 py-1 text-[11px] font-mono font-medium rounded transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                              dmrSlot === slotNum
+                                ? 'bg-[#1D283A] text-cyan-300'
+                                : 'text-slate-500 hover:text-slate-200'
+                            }`}
+                          >
+                            TS{slotNum}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <input
+                      type="text"
+                      inputMode={spec.inputMode}
+                      value={currentValue}
+                      onChange={(e) =>
+                        setDraftTargets((prev) => ({
+                          ...prev,
+                          [spec.id]: e.target.value,
+                        }))
+                      }
+                      placeholder={spec.placeholder}
+                      aria-label={`${spec.label} talkgroup or reflector`}
+                      className="flex-1 min-w-[150px] h-8 px-2.5 text-xs font-mono bg-[#0D131D] border border-[#1F2A3C] rounded-md text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 transition-colors"
+                    />
+                  </div>
+
+                  {/* Quick-fill talkgroup presets */}
+                  <div className="flex items-center gap-1 overflow-x-auto">
+                    {spec.presets.map((preset) => (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        onClick={() =>
+                          setDraftTargets((prev) => ({
+                            ...prev,
+                            [spec.id]: preset.value,
+                          }))
+                        }
+                        className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                          currentValue.toUpperCase() === preset.value.toUpperCase()
+                            ? 'border-cyan-500/50 bg-[#162336] text-cyan-300'
+                            : 'border-[#1F2A3C] bg-[#0D131D] text-slate-400 hover:text-slate-200 hover:border-[#2C3B52]'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Column 3: Connect & Unlink actions */}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="submit"
+                    disabled={isBusy || !currentValue.trim()}
+                    className="inline-flex items-center justify-center gap-1.5 h-8 px-3 text-xs font-medium rounded-md bg-cyan-500/15 border border-cyan-500/40 text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+                  >
+                    {isBusy ? (
+                      <RotateCw className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <Link2 className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span>Connect</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy || !isLinked}
+                    onClick={() => void handleDisconnectClick(spec.id)}
+                    className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 text-xs font-medium rounded-md border border-[#243247] bg-[#131A26] text-slate-300 hover:text-rose-300 hover:border-rose-500/40 disabled:opacity-35 disabled:cursor-not-allowed transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+                  >
+                    <Unlink className="h-3.5 w-3.5 shrink-0" />
+                    <span>Unlink</span>
+                  </button>
+                </div>
+              </form>
+            );
+          })}
         </div>
       </section>
 

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { FileCode2, Sliders, Terminal } from 'lucide-react';
 import { ArchitectureView } from './components/ArchitectureView';
 import { ConfigEditorView } from './components/ConfigEditorView';
 import { CrossModeView } from './components/CrossModeView';
@@ -7,14 +8,17 @@ import { RawLogView } from './components/RawLogView';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import type {
+  ConnectionsResponse,
   CrossModeBridgeId,
   CrossModeConfig,
   CrossModeSavePayload,
+  DigitalModeId,
   HeardEntry,
   MmdvmConfig,
   MmdvmConfigSavePayload,
   NavTab,
   ServiceStatus,
+  SetupSubTab,
 } from './types';
 
 interface ToastMessage {
@@ -22,6 +26,12 @@ interface ToastMessage {
   tone: 'success' | 'error';
   text: string;
 }
+
+const SETUP_SUB_TABS: Array<{ id: SetupSubTab; label: string; icon: typeof Sliders }> = [
+  { id: 'config', label: 'Configuration', icon: Sliders },
+  { id: 'logs', label: 'Raw Log', icon: Terminal },
+  { id: 'install', label: 'Install & System', icon: FileCode2 },
+];
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('live');
@@ -33,10 +43,12 @@ export default function App() {
   const [status, setStatus] = useState<ServiceStatus | null>(null);
   const [config, setConfig] = useState<MmdvmConfig | null>(null);
   const [crossmode, setCrossmode] = useState<CrossModeConfig | null>(null);
+  const [connections, setConnections] = useState<ConnectionsResponse | null>(null);
 
   const [loadingLogs, setLoadingLogs] = useState(true);
   const [loadingConfig, setLoadingConfig] = useState(true);
   const [loadingCrossmode, setLoadingCrossmode] = useState(true);
+  const [loadingConnections, setLoadingConnections] = useState(true);
   const [streamState, setStreamState] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
   const [logError, setLogError] = useState<string | null>(null);
 
@@ -79,10 +91,25 @@ export default function App() {
     }
   }, [pushToast]);
 
+  const fetchConnections = useCallback(async () => {
+    setLoadingConnections(true);
+    try {
+      const res = await fetch('/api/connections');
+      if (!res.ok) throw new Error('Unable to load talkgroup connections');
+      const data: ConnectionsResponse = await res.json();
+      setConnections(data);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed to load talkgroup connections');
+    } finally {
+      setLoadingConnections(false);
+    }
+  }, [pushToast]);
+
   useEffect(() => {
     void fetchConfig();
     void fetchCrossmode();
-  }, [fetchConfig, fetchCrossmode]);
+    void fetchConnections();
+  }, [fetchConfig, fetchCrossmode, fetchConnections]);
 
   // Real-time Server-Sent Events connection to MMDVM log tail
   useEffect(() => {
@@ -187,6 +214,7 @@ export default function App() {
     if (data.config) {
       setConfig(data.config);
     }
+    void fetchConnections();
     if (restartAfter) {
       await handleServiceAction('restart');
     } else {
@@ -233,6 +261,44 @@ export default function App() {
     }
   };
 
+  const handleConnectMode = async (mode: DigitalModeId, target: string, slot?: 1 | 2) => {
+    try {
+      const res = await fetch(`/api/connections/${mode}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(slot ? { target, slot } : { target }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `Failed to connect ${mode.toUpperCase()}`);
+      if (data.connections) {
+        setConnections(data.connections);
+      }
+      pushToast('success', data.message || `Linked ${mode.toUpperCase()} to ${target}.`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : `Failed to link ${mode.toUpperCase()}`);
+    }
+  };
+
+  const handleDisconnectMode = async (mode: DigitalModeId, slot?: 1 | 2) => {
+    try {
+      const res = await fetch(`/api/connections/${mode}/disconnect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(slot ? { slot } : {}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `Failed to unlink ${mode.toUpperCase()}`);
+      if (data.connections) {
+        setConnections(data.connections);
+      }
+      pushToast('success', data.message || `Unlinked ${mode.toUpperCase()}.`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : `Failed to unlink ${mode.toUpperCase()}`);
+    }
+  };
+
+  const isSetupView = activeTab === 'config' || activeTab === 'logs' || activeTab === 'install';
+
   return (
     <div className="min-h-screen flex bg-[#090D14] text-[#E6EDF5]">
       <Sidebar
@@ -274,11 +340,55 @@ export default function App() {
             </div>
           )}
 
+          {isSetupView && (
+            <div className="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-[#1F2A3C]">
+              <div>
+                <h2 className="text-base font-semibold text-slate-100">Setup</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Configure MMDVMHost hardware &amp; modes, inspect raw logs, and review native system files.
+                </p>
+              </div>
+              <div
+                role="tablist"
+                aria-label="Setup sections"
+                className="inline-flex items-center gap-1 p-1 bg-[#111722] border border-[#1F2A3C] rounded-lg overflow-x-auto self-start sm:self-auto"
+              >
+                {SETUP_SUB_TABS.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setActiveTab(item.id)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                        active
+                          ? 'bg-[#1D283A] text-cyan-300'
+                          : 'text-slate-400 hover:text-slate-100'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0" />
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {activeTab === 'live' && (
             <LiveActivityView
               entries={entries}
               activeTransmission={activeTransmission}
               status={status}
+              config={config}
+              connections={connections}
+              loadingConnections={loadingConnections}
+              onConnectMode={handleConnectMode}
+              onDisconnectMode={handleDisconnectMode}
+              onOpenConfig={() => setActiveTab('config')}
               streamState={streamState}
               loading={loadingLogs}
               error={logError}

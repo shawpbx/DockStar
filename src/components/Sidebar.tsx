@@ -1,5 +1,19 @@
-import { Activity, ArrowLeftRight, FileCode2, Play, RotateCw, Sliders, Square, Terminal, X } from 'lucide-react';
-import type { CrossModeConfig, MmdvmConfig, NavTab, ServiceStatus } from '../types';
+import { useEffect, useState } from 'react';
+import {
+  Activity,
+  ArrowLeftRight,
+  ChevronDown,
+  ChevronRight,
+  FileCode2,
+  Play,
+  RotateCw,
+  Settings2,
+  Sliders,
+  Square,
+  Terminal,
+  X,
+} from 'lucide-react';
+import type { CrossModeConfig, MmdvmConfig, NavTab, ServiceStatus, SetupSubTab } from '../types';
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -13,13 +27,20 @@ interface SidebarProps {
   onCloseMobile: () => void;
 }
 
-const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Activity }> = [
+const PRIMARY_NAV_ITEMS: Array<{ id: 'live' | 'crossmode'; label: string; icon: typeof Activity }> = [
   { id: 'live', label: 'Live Activity', icon: Activity },
-  { id: 'config', label: 'Configuration', icon: Sliders },
   { id: 'crossmode', label: 'Cross-Mode', icon: ArrowLeftRight },
+];
+
+const SETUP_NAV_ITEMS: Array<{ id: SetupSubTab; label: string; icon: typeof Sliders }> = [
+  { id: 'config', label: 'Configuration', icon: Sliders },
   { id: 'logs', label: 'Raw Log', icon: Terminal },
   { id: 'install', label: 'Install & System', icon: FileCode2 },
 ];
+
+function isSetupTab(tab: NavTab): tab is SetupSubTab {
+  return tab === 'config' || tab === 'logs' || tab === 'install';
+}
 
 function formatUptime(seconds?: number): string {
   if (!seconds || seconds <= 0) return '0m 00s';
@@ -41,6 +62,17 @@ export function Sidebar({
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
+  const inSetup = isSetupTab(activeTab);
+  const [setupExpanded, setSetupExpanded] = useState<boolean>(inSetup);
+  const [lastSetupTab, setLastSetupTab] = useState<SetupSubTab>('config');
+
+  useEffect(() => {
+    if (isSetupTab(activeTab)) {
+      setSetupExpanded(true);
+      setLastSetupTab(activeTab);
+    }
+  }, [activeTab]);
+
   const isRunning = Boolean(status?.running);
   const isTransmitting = Boolean(status?.activeTransmission);
 
@@ -84,6 +116,15 @@ export function Sidebar({
         ? 'bg-amber-400'
         : 'bg-emerald-500';
 
+  const handleSetupClick = () => {
+    if (!inSetup) {
+      setSetupExpanded(true);
+      onSelectTab(lastSetupTab);
+    } else {
+      setSetupExpanded((prev) => !prev);
+    }
+  };
+
   const sidebarContent = (
     <div className="flex h-full flex-col bg-[#0D121B] border-r border-[#1F2A3C]">
       {/* Brand header */}
@@ -112,7 +153,7 @@ export function Sidebar({
 
       {/* Primary navigation */}
       <nav aria-label="Primary navigation" className="px-3 py-4 space-y-1">
-        {NAV_ITEMS.map((item) => {
+        {PRIMARY_NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;
           return (
@@ -134,6 +175,57 @@ export function Sidebar({
             </button>
           );
         })}
+
+        {/* Setup parent tab with nested Configuration, Raw Log, and Install & System */}
+        <div className="pt-0.5">
+          <button
+            type="button"
+            onClick={handleSetupClick}
+            aria-expanded={setupExpanded}
+            className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-sm font-medium rounded-md transition-colors duration-150 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+              inSetup
+                ? 'bg-[#131C2B] text-cyan-300'
+                : 'text-slate-400 hover:text-slate-100 hover:bg-[#131A26]'
+            }`}
+          >
+            <span className="flex items-center gap-3">
+              <Settings2 className={`h-4 w-4 shrink-0 ${inSetup ? 'text-cyan-400' : 'text-slate-500'}`} />
+              <span>Setup</span>
+            </span>
+            {setupExpanded ? (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+            )}
+          </button>
+
+          {setupExpanded && (
+            <div className="mt-1 ml-4 pl-2.5 border-l border-[#1F2A3C] space-y-0.5">
+              {SETUP_NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      onSelectTab(item.id);
+                      onCloseMobile();
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-2.5 py-2 text-[13px] font-medium rounded-md transition-colors duration-150 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                      active
+                        ? 'bg-[#162030] text-cyan-300'
+                        : 'text-slate-400 hover:text-slate-100 hover:bg-[#131A26]'
+                    }`}
+                  >
+                    <Icon className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-cyan-400' : 'text-slate-500'}`} />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </nav>
 
       {/* Station summary (unboxed metadata separated by hairline) */}

@@ -30,6 +30,11 @@ const ALLOWED_ACTIONS = new Set(['start', 'stop', 'restart']);
 const ALLOWED_BRIDGES = ['ysf2dmr', 'dmr2ysf', 'ysf2p25', 'ysf2nxdn', 'dmr2nxdn'] as const;
 type CrossModeBridgeId = (typeof ALLOWED_BRIDGES)[number];
 const ALLOWED_BRIDGE_SET = new Set<string>(ALLOWED_BRIDGES);
+const ALLOWED_DIGITAL_MODES = ['dmr', 'ysf', 'dstar', 'p25', 'nxdn'] as const;
+type DigitalModeId = (typeof ALLOWED_DIGITAL_MODES)[number];
+const ALLOWED_DIGITAL_MODE_SET = new Set<string>(ALLOWED_DIGITAL_MODES);
+const YSF_ROOM_RE = /^[A-Za-z0-9._ -]{1,32}$/;
+const DSTAR_REFLECTOR_RE = /^(REF|XRF|DCS|XLX)[0-9]{3}[A-Z]$/;
 const ALLOWED_SYSTEMD_UNITS = new Set<string>([
   'mmdvmhost.service',
   'ysfgateway.service',
@@ -842,6 +847,366 @@ function validateAndWriteCrossMode(body: Record<string, unknown>) {
 }
 
 // ---------------------------------------------------------------------------
+// Digital Mode Talkgroup / Reflector Connections (DMR, YSF, D-Star, P25, NXDN)
+// ---------------------------------------------------------------------------
+const connectionUpdatedAt: Record<DigitalModeId, string | null> = {
+  dmr: null,
+  ysf: null,
+  dstar: null,
+  p25: null,
+  nxdn: null,
+};
+
+function patchIniFilePreservingComments(
+  iniPath: string,
+  updates: Record<string, Record<string, string>>,
+  createIfMissing = false,
+) {
+  if (!fs.existsSync(iniPath)) {
+    if (!createIfMissing) {
+      throw new Error(`Configuration file not found: ${path.basename(iniPath)}`);
+    }
+    const created: string[] = [];
+    for (const [sec, kv] of Object.entries(updates)) {
+      created.push(`[${sec}]`);
+      for (const [k, v] of Object.entries(kv)) {
+        created.push(`${k}=${v}`);
+      }
+      created.push('');
+    }
+    fs.writeFileSync(iniPath, created.join('\n'), 'utf-8');
+    return;
+  }
+
+  const lines = fs.readFileSync(iniPath, 'utf-8').split(/\r?\n/);
+  let currentSection: string | null = null;
+  const applied: Record<string, Set<string>> = {};
+  for (const sec of Object.keys(updates)) applied[sec] = new Set();
+  const output: string[] = [];
+
+  const flushMissing = (sec: string | null) => {
+    if (sec && updates[sec]) {
+      for (const [k, v] of Object.entries(updates[sec])) {
+        if (!applied[sec].has(k)) {
+          output.push(`${k}=${v}`);
+          applied[sec].add(k);
+        }
+      }
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      flushMissing(currentSection);
+      currentSection = trimmed.slice(1, -1).trim();
+      output.push(line);
+      continue;
+    }
+    if (
+      currentSection &&
+      updates[currentSection] &&
+      line.includes('=') &&
+      !trimmed.startsWith('#') &&
+      !trimmed.startsWith(';')
+    ) {
+      const key = line.slice(0, line.indexOf('=')).trim();
+      if (key in updates[currentSection]) {
+        output.push(`${key}=${updates[currentSection][key]}`);
+        applied[currentSection].add(key);
+        continue;
+      }
+    }
+    output.push(line);
+  }
+  flushMissing(currentSection);
+
+  for (const [sec, kv] of Object.entries(updates)) {
+    if (applied[sec].size === 0) {
+      output.push('', `[${sec}]`);
+      for (const [k, v] of Object.entries(kv)) {
+        output.push(`${k}=${v}`);
+      }
+    }
+  }
+
+  fs.writeFileSync(iniPath, output.join('\n').replace(/\n*$/, '\n'), 'utf-8');
+}
+
+function parseDmrOptionsLink(optionsRaw: string): { target: string; slot: 1 | 2 } | null {
+  const m = optionsRaw.match(/(?:^|;)\s*TS([12])_1=(\d{1,8})\s*(?:;|$)/i);
+  if (!m) return null;
+  return {
+    slot: m[1] === '1' ? 1 : 2,
+    target: m[2],
+  };
+}
+
+function updateDmrOptionsLink(existingOptions: string, tg: number | null, slot: 1 | 2): string {
+  const tokens = existingOptions
+    .split(';')
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0 && !/^TS[12]_1=/i.test(t));
+  if (tg !== null) {
+    tokens.push(`TS${slot}_1=${tg}`);
+  }
+  return tokens.length > 0 ? `${tokens.join(';')};` : '';
+}
+
+async function isUnitRunningSafe(unit: string): Promise<boolean> {
+  if (MOCK_MODE) return mockRunning;
+  try {
+    const result = await querySystemdUnit(unit);
+    return result.running;
+  } catch {
+    return false;
+  }
+}
+
+async function restartUnitIfAvailable(unit: string): Promise<void> {
+  if (MOCK_MODE) return;
+  try {
+    await runSystemctlControl('restart', unit);
+  } catch {
+    // Allow saving target even if the gateway service is not installed/running yet
+  }
+}
+
+async function readModeConnections() {
+  const cfgDir = path.dirname(MMDVM_INI_PATH);
+  const ysfIniPath = path.join(cfgDir, 'YSFGateway.ini');
+  const p25IniPath = path.join(cfgDir, 'P25Gateway.ini');
+  const nxdnIniPath = path.join(cfgDir, 'NXDNGateway.ini');
+  const dstarIniPath = path.join(cfgDir, 'DStarReflector.ini');
+
+  const readSectionKey = (filePath: string, section: string, key: string): string => {
+    if (!fs.existsSync(filePath)) return '';
+    const parsed = parseIniToSections(fs.readFileSync(filePath, 'utf-8'));
+    return (parsed[section]?.[key] || '').trim();
+  };
+
+  const mmdvmSections = fs.existsSync(MMDVM_INI_PATH)
+    ? parseIniToSections(fs.readFileSync(MMDVM_INI_PATH, 'utf-8'))
+    : {};
+  const dmrOptions = (mmdvmSections['DMR Network']?.['Options'] || '').trim();
+  const dmrLink = parseDmrOptionsLink(dmrOptions);
+  const defaultSlot: 1 | 2 = (mmdvmSections['General']?.['Duplex'] || '0').trim() === '1' ? 1 : 2;
+
+  const ysfTarget = readSectionKey(ysfIniPath, 'Network', 'Startup');
+  const p25Target = readSectionKey(p25IniPath, 'Network', 'Startup');
+  const nxdnTarget = readSectionKey(nxdnIniPath, 'Network', 'Startup');
+  const dstarTarget = readSectionKey(dstarIniPath, 'Network', 'Startup');
+
+  const [mmdvmRunning, ysfRunning, p25Running, nxdnRunning] = await Promise.all([
+    isUnitRunningSafe(MMDVM_SERVICE),
+    isUnitRunningSafe('ysfgateway.service'),
+    isUnitRunningSafe('p25gateway.service'),
+    isUnitRunningSafe('nxdngateway.service'),
+  ]);
+
+  return {
+    modes: {
+      dmr: {
+        mode: 'dmr' as const,
+        label: 'DMR',
+        target: dmrLink?.target || '',
+        connected: Boolean(dmrLink),
+        slot: dmrLink?.slot ?? defaultSlot,
+        service: MMDVM_SERVICE,
+        serviceRunning: mmdvmRunning,
+        configFile: path.basename(MMDVM_INI_PATH),
+        updatedAt: connectionUpdatedAt.dmr,
+      },
+      ysf: {
+        mode: 'ysf' as const,
+        label: 'YSF',
+        target: ysfTarget,
+        connected: ysfTarget.length > 0,
+        service: 'ysfgateway.service',
+        serviceRunning: ysfRunning,
+        configFile: 'YSFGateway.ini',
+        updatedAt: connectionUpdatedAt.ysf,
+      },
+      dstar: {
+        mode: 'dstar' as const,
+        label: 'D-Star',
+        target: dstarTarget,
+        connected: dstarTarget.length > 0,
+        service: MMDVM_SERVICE,
+        serviceRunning: mmdvmRunning,
+        configFile: 'DStarReflector.ini',
+        updatedAt: connectionUpdatedAt.dstar,
+      },
+      p25: {
+        mode: 'p25' as const,
+        label: 'P25',
+        target: p25Target,
+        connected: p25Target.length > 0,
+        service: 'p25gateway.service',
+        serviceRunning: p25Running,
+        configFile: 'P25Gateway.ini',
+        updatedAt: connectionUpdatedAt.p25,
+      },
+      nxdn: {
+        mode: 'nxdn' as const,
+        label: 'NXDN',
+        target: nxdnTarget,
+        connected: nxdnTarget.length > 0,
+        service: 'nxdngateway.service',
+        serviceRunning: nxdnRunning,
+        configFile: 'NXDNGateway.ini',
+        updatedAt: connectionUpdatedAt.nxdn,
+      },
+    },
+    mockMode: MOCK_MODE,
+  };
+}
+
+async function applyModeConnection(mode: DigitalModeId, rawTarget: string | null, rawSlot?: unknown) {
+  const cfgDir = path.dirname(MMDVM_INI_PATH);
+  const ts = formatMmdvmTimestamp();
+
+  if (mode === 'dmr') {
+    const slot: 1 | 2 = Number(rawSlot) === 1 ? 1 : 2;
+    const mmdvmSections = fs.existsSync(MMDVM_INI_PATH)
+      ? parseIniToSections(fs.readFileSync(MMDVM_INI_PATH, 'utf-8'))
+      : {};
+    const existingOptions = (mmdvmSections['DMR Network']?.['Options'] || '').trim();
+
+    if (rawTarget === null) {
+      const nextOptions = updateDmrOptionsLink(existingOptions, null, slot);
+      patchIniFilePreservingComments(MMDVM_INI_PATH, { 'DMR Network': { Options: nextOptions } });
+      await restartUnitIfAvailable(MMDVM_SERVICE);
+      connectionUpdatedAt.dmr = new Date().toISOString();
+      if (MOCK_MODE) {
+        appendLogLineAndBroadcast(`M: ${ts} DMR Slot ${slot}, unlinked static talkgroup (Options cleared)`);
+      }
+      return { message: 'Unlinked DMR static talkgroup.' };
+    }
+
+    const cleaned = sanitizeIniString(rawTarget, 12);
+    if (!/^\d+$/.test(cleaned)) {
+      throw new Error('DMR Talkgroup must be a numeric TG ID (1–16777215).');
+    }
+    const tgNum = Number.parseInt(cleaned, 10);
+    if (!Number.isInteger(tgNum) || tgNum < 1 || tgNum > 16777215) {
+      throw new Error('DMR Talkgroup must be between 1 and 16777215.');
+    }
+    const nextOptions = updateDmrOptionsLink(existingOptions, tgNum, slot);
+    patchIniFilePreservingComments(MMDVM_INI_PATH, { 'DMR Network': { Options: nextOptions } });
+    await restartUnitIfAvailable(MMDVM_SERVICE);
+    connectionUpdatedAt.dmr = new Date().toISOString();
+    if (MOCK_MODE) {
+      appendLogLineAndBroadcast(`M: ${ts} DMR Slot ${slot}, linked static talkgroup TG ${tgNum} via MMDVM.ini`);
+    }
+    return { message: `Linked DMR Slot ${slot} to TG ${tgNum}.` };
+  }
+
+  if (mode === 'ysf') {
+    const ysfPath = path.join(cfgDir, 'YSFGateway.ini');
+    if (rawTarget === null) {
+      patchIniFilePreservingComments(ysfPath, { Network: { Startup: '' } });
+      await restartUnitIfAvailable('ysfgateway.service');
+      connectionUpdatedAt.ysf = new Date().toISOString();
+      if (MOCK_MODE) {
+        appendLogLineAndBroadcast(`M: ${ts} YSFGateway, unlinked from YSF reflector`);
+      }
+      return { message: 'Unlinked YSF reflector.' };
+    }
+    const room = sanitizeIniString(rawTarget, 32);
+    if (!YSF_ROOM_RE.test(room)) {
+      throw new Error('YSF room/reflector must be 1–32 characters (letters, digits, spaces, ., _, -).');
+    }
+    patchIniFilePreservingComments(ysfPath, { Network: { Startup: room } });
+    await restartUnitIfAvailable('ysfgateway.service');
+    connectionUpdatedAt.ysf = new Date().toISOString();
+    if (MOCK_MODE) {
+      appendLogLineAndBroadcast(`M: ${ts} YSFGateway, linked to ${room}`);
+    }
+    return { message: `Linked YSFGateway to ${room}.` };
+  }
+
+  if (mode === 'dstar') {
+    const dstarPath = path.join(cfgDir, 'DStarReflector.ini');
+    if (rawTarget === null) {
+      if (fs.existsSync(dstarPath)) {
+        patchIniFilePreservingComments(dstarPath, { Network: { Startup: '' } }, true);
+      }
+      connectionUpdatedAt.dstar = new Date().toISOString();
+      if (MOCK_MODE) {
+        appendLogLineAndBroadcast(`M: ${ts} D-Star, unlinked reflector`);
+      }
+      return { message: 'Unlinked D-Star reflector.' };
+    }
+    const reflector = sanitizeIniString(rawTarget, 10).toUpperCase().replace(/\s+/g, '');
+    if (!DSTAR_REFLECTOR_RE.test(reflector)) {
+      throw new Error('D-Star reflector must match REF/XRF/DCS/XLX + 3 digits + module letter (e.g. REF030C).');
+    }
+    patchIniFilePreservingComments(dstarPath, { Network: { Startup: reflector } }, true);
+    connectionUpdatedAt.dstar = new Date().toISOString();
+    if (MOCK_MODE) {
+      appendLogLineAndBroadcast(`M: ${ts} D-Star, linked to reflector ${reflector}`);
+    }
+    return { message: `Linked D-Star reflector to ${reflector}.` };
+  }
+
+  if (mode === 'p25') {
+    const p25Path = path.join(cfgDir, 'P25Gateway.ini');
+    if (rawTarget === null) {
+      patchIniFilePreservingComments(p25Path, { Network: { Startup: '' } });
+      await restartUnitIfAvailable('p25gateway.service');
+      connectionUpdatedAt.p25 = new Date().toISOString();
+      if (MOCK_MODE) {
+        appendLogLineAndBroadcast(`M: ${ts} P25Gateway, unlinked from P25 talkgroup`);
+      }
+      return { message: 'Unlinked P25 talkgroup.' };
+    }
+    const cleaned = sanitizeIniString(rawTarget, 8);
+    if (!/^\d+$/.test(cleaned)) {
+      throw new Error('P25 Talkgroup must be a numeric TG ID (1–65535).');
+    }
+    const tgNum = Number.parseInt(cleaned, 10);
+    if (!Number.isInteger(tgNum) || tgNum < 1 || tgNum > 65535) {
+      throw new Error('P25 Talkgroup must be between 1 and 65535.');
+    }
+    patchIniFilePreservingComments(p25Path, { Network: { Startup: String(tgNum) } });
+    await restartUnitIfAvailable('p25gateway.service');
+    connectionUpdatedAt.p25 = new Date().toISOString();
+    if (MOCK_MODE) {
+      appendLogLineAndBroadcast(`M: ${ts} P25Gateway, linked to TG ${tgNum}`);
+    }
+    return { message: `Linked P25Gateway to TG ${tgNum}.` };
+  }
+
+  // NXDN
+  const nxdnPath = path.join(cfgDir, 'NXDNGateway.ini');
+  if (rawTarget === null) {
+    patchIniFilePreservingComments(nxdnPath, { Network: { Startup: '' } });
+    await restartUnitIfAvailable('nxdngateway.service');
+    connectionUpdatedAt.nxdn = new Date().toISOString();
+    if (MOCK_MODE) {
+      appendLogLineAndBroadcast(`M: ${ts} NXDNGateway, unlinked from NXDN talkgroup`);
+    }
+    return { message: 'Unlinked NXDN talkgroup.' };
+  }
+  const cleaned = sanitizeIniString(rawTarget, 8);
+  if (!/^\d+$/.test(cleaned)) {
+    throw new Error('NXDN Talkgroup must be a numeric TG ID (1–65535).');
+  }
+  const tgNum = Number.parseInt(cleaned, 10);
+  if (!Number.isInteger(tgNum) || tgNum < 1 || tgNum > 65535) {
+    throw new Error('NXDN Talkgroup must be between 1 and 65535.');
+  }
+  patchIniFilePreservingComments(nxdnPath, { Network: { Startup: String(tgNum) } });
+  await restartUnitIfAvailable('nxdngateway.service');
+  connectionUpdatedAt.nxdn = new Date().toISOString();
+  if (MOCK_MODE) {
+    appendLogLineAndBroadcast(`M: ${ts} NXDNGateway, linked to TG ${tgNum}`);
+  }
+  return { message: `Linked NXDNGateway to TG ${tgNum}.` };
+}
+
+// ---------------------------------------------------------------------------
 // Log File Management, Mock Runtime & SSE Broadcast
 // ---------------------------------------------------------------------------
 function getTodayLogPath(): string {
@@ -1318,6 +1683,48 @@ async function startServer() {
       });
     } catch (err) {
       res.status(503).json({ detail: err instanceof Error ? err.message : 'Bridge systemctl action failed' });
+    }
+  });
+
+  // 7b. Digital Mode Talkgroup / Reflector Connections (DMR, YSF, D-Star, P25, NXDN)
+  app.get('/api/connections', async (_req: Request, res: Response) => {
+    try {
+      res.json(await readModeConnections());
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : 'Unable to read mode connections' });
+    }
+  });
+
+  app.post('/api/connections/:mode', async (req: Request, res: Response) => {
+    const mode = String(req.params.mode || '').toLowerCase();
+    if (!ALLOWED_DIGITAL_MODE_SET.has(mode)) {
+      res.status(400).json({ detail: 'Unsupported digital mode. Allowed: dmr, ysf, dstar, p25, nxdn.' });
+      return;
+    }
+    const target = typeof req.body?.target === 'string' ? req.body.target : String(req.body?.target ?? '');
+    if (!target.trim()) {
+      res.status(400).json({ detail: 'A talkgroup or reflector target is required.' });
+      return;
+    }
+    try {
+      const outcome = await applyModeConnection(mode as DigitalModeId, target, req.body?.slot);
+      res.json({ ok: true, message: outcome.message, connections: await readModeConnections() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to connect talkgroup' });
+    }
+  });
+
+  app.post('/api/connections/:mode/disconnect', async (req: Request, res: Response) => {
+    const mode = String(req.params.mode || '').toLowerCase();
+    if (!ALLOWED_DIGITAL_MODE_SET.has(mode)) {
+      res.status(400).json({ detail: 'Unsupported digital mode. Allowed: dmr, ysf, dstar, p25, nxdn.' });
+      return;
+    }
+    try {
+      const outcome = await applyModeConnection(mode as DigitalModeId, null, req.body?.slot);
+      res.json({ ok: true, message: outcome.message, connections: await readModeConnections() });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : 'Failed to unlink talkgroup' });
     }
   });
 

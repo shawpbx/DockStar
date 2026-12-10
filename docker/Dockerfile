@@ -15,11 +15,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     libmosquitto-dev \
     libsamplerate0-dev \
+    nlohmann-json3-dev \
+    pkg-config \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 RUN git clone --depth 1 https://github.com/g4klx/MMDVMHost.git \
     && cd MMDVMHost \
-    && make -j"$(nproc)"
+    && make GitVersion.h \
+    && make -j"$(nproc)" \
+    && if [ -x ./MMDVMHost ]; then install -m 755 ./MMDVMHost /usr/local/bin/MMDVMHost; \
+       elif [ -x ./MMDVM-Host ]; then install -m 755 ./MMDVM-Host /usr/local/bin/MMDVMHost; \
+       else echo "MMDVMHost binary not produced" >&2; exit 1; fi
 
 # Stage 3: Debian-based runtime with MMDVMHost + Python FastAPI + Supervisor (no systemd, no sudo)
 FROM python:3.11-slim-bookworm
@@ -44,8 +50,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY --from=mmdvmhost-builder /src/MMDVMHost/MMDVMHost /usr/local/bin/MMDVMHost
-RUN chmod +x /usr/local/bin/MMDVMHost
+COPY --from=mmdvmhost-builder /usr/local/bin/MMDVMHost /usr/local/bin/MMDVMHost
 
 COPY backend/requirements.txt ./backend/requirements.txt
 RUN pip install --no-cache-dir -r ./backend/requirements.txt

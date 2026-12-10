@@ -238,8 +238,8 @@ def read_config_dict() -> dict:
         "duplex": _get_bool(parser, "General", "Duplex", False),
         "timeout": _get_int(parser, "General", "Timeout", 180),
         "rfModeHang": _get_int(parser, "General", "RFModeHang", 10),
-        "rxFrequency": _get_int(parser, "Info", "RXFrequency", 438800000),
-        "txFrequency": _get_int(parser, "Info", "TXFrequency", 438800000),
+        "rxFrequency": _get_int(parser, "Info", "RXFrequency", 430000000),
+        "txFrequency": _get_int(parser, "Info", "TXFrequency", 430000000),
         "power": _get_int(parser, "Info", "Power", 1),
         "latitude": _get_float(parser, "Info", "Latitude", 0.0),
         "longitude": _get_float(parser, "Info", "Longitude", 0.0),
@@ -248,12 +248,12 @@ def read_config_dict() -> dict:
         "description": parser.get("Info", "Description", fallback="").strip(),
         "dmrColorCode": _get_int(parser, "DMR", "ColorCode", 1),
         "modes": {
-            "dmr": _get_bool(parser, "DMR", "Enable", True),
+            "dmr": _get_bool(parser, "DMR", "Enable", False),
             "ysf": _get_bool(parser, "System Fusion", "Enable", False),
             "dstar": _get_bool(parser, "D-Star", "Enable", False),
             "nxdn": _get_bool(parser, "NXDN", "Enable", False),
             "p25": _get_bool(parser, "P25", "Enable", False),
-            "dmrNetwork": _get_bool(parser, "DMR Network", "Enable", True),
+            "dmrNetwork": _get_bool(parser, "DMR Network", "Enable", False),
             "ysfNetwork": _get_bool(parser, "System Fusion Network", "Enable", False),
             "dstarNetwork": _get_bool(parser, "D-Star Network", "Enable", False),
             "nxdnNetwork": _get_bool(parser, "NXDN Network", "Enable", False),
@@ -280,7 +280,7 @@ def read_config_dict() -> dict:
             "remotePort": _get_int(parser, "DMR Network", "RemotePort", 62031),
             "localPort": _get_int(parser, "DMR Network", "LocalPort", 62032),
             "jitter": _get_int(parser, "DMR Network", "Jitter", 360),
-            "slot1": _get_bool(parser, "DMR Network", "Slot1", True),
+            "slot1": _get_bool(parser, "DMR Network", "Slot1", False),
             "slot2": _get_bool(parser, "DMR Network", "Slot2", True),
             "hasPassword": bool(existing_pw),
         },
@@ -392,6 +392,51 @@ def write_config_preserving_comments(payload: MmdvmConfigPayload) -> None:
                 output.append(f"{k}={v}")
 
     MMDVM_INI_PATH.write_text("\n".join(output) + "\n", encoding="utf-8")
+    _sync_gateway_station_identity(payload)
+
+
+def _patch_ini_file(ini_path: Path, updates: dict[str, dict[str, str]]) -> None:
+    if not ini_path.is_file():
+        return
+    lines = ini_path.read_text(encoding="utf-8").splitlines()
+    current_section: Optional[str] = None
+    output: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            current_section = stripped[1:-1].strip()
+            output.append(line)
+            continue
+        if current_section in updates and "=" in line and not stripped.startswith(("#", ";")):
+            key = line.split("=", 1)[0].strip()
+            if key in updates[current_section]:
+                output.append(f"{key}={updates[current_section][key]}")
+                continue
+        output.append(line)
+    ini_path.write_text("\n".join(output) + "\n", encoding="utf-8")
+
+
+def _sync_gateway_station_identity(payload: MmdvmConfigPayload) -> None:
+    """Keep YSFGateway, P25Gateway, and NXDNGateway station identity aligned with MMDVM.ini."""
+    cfg_dir = MMDVM_INI_PATH.parent
+    _patch_ini_file(
+        cfg_dir / "YSFGateway.ini",
+        {
+            "General": {"Callsign": payload.callsign, "Id": str(payload.dmrId)},
+            "Info": {
+                "RXFrequency": str(payload.rxFrequency),
+                "TXFrequency": str(payload.txFrequency),
+                "Power": str(payload.power),
+                "Latitude": f"{payload.latitude:.4f}",
+                "Longitude": f"{payload.longitude:.4f}",
+                "Height": str(payload.height),
+                "Name": payload.location,
+                "Description": payload.description,
+            },
+        },
+    )
+    _patch_ini_file(cfg_dir / "P25Gateway.ini", {"General": {"Callsign": payload.callsign}})
+    _patch_ini_file(cfg_dir / "NXDNGateway.ini", {"General": {"Callsign": payload.callsign}})
 
 
 # ---------------------------------------------------------------------------
@@ -936,8 +981,8 @@ def read_crossmode_dict() -> dict:
         "dmr2ysf": {
             "enable": _get_bool(parser, "DMR2YSF", "Enable", False),
             "defaultTG": _get_int(parser, "DMR2YSF", "DefaultTG", 70001),
-            "ysfStartupHost": parser.get("DMR2YSF", "YSFStartupHost", fallback="US-AmericaLink").strip(),
-            "ysfNetworkAddress": parser.get("DMR2YSF", "YSFNetworkAddress", fallback="americalink.ysfreflector.de").strip(),
+            "ysfStartupHost": parser.get("DMR2YSF", "YSFStartupHost", fallback="").strip(),
+            "ysfNetworkAddress": parser.get("DMR2YSF", "YSFNetworkAddress", fallback="127.0.0.1").strip(),
             "ysfNetworkPort": _get_int(parser, "DMR2YSF", "YSFNetworkPort", 42000),
             "ysfLocalPort": _get_int(parser, "DMR2YSF", "YSFLocalPort", 42013),
         },

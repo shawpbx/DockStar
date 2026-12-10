@@ -4,23 +4,26 @@ import type { ProjectFileItem } from '../types';
 
 const DIRECTORY_TREE = `dockstar/
 ├── backend/
-│   ├── main.py                # FastAPI SSE log stream, MMDVM.ini API, supervisorctl & MOCK_MODE
+│   ├── main.py                # FastAPI SSE log stream, INI APIs, USB scanner & supervisorctl
 │   ├── mmdvm_parser.py        # Standard MMDVM-YYYY-MM-DD.log voice header/end parser
 │   └── requirements.txt       # fastapi, uvicorn[standard], pydantic
 ├── config/
-│   ├── MMDVM.ini              # Sample INI configuration (mount to /etc/mmdvmhost in Docker)
-│   └── CrossMode.ini          # Cross-Mode bridge configs (YSF2DMR, DMR2YSF, YSF2P25, NXDN)
-├── logs/
-│   └── MMDVM-YYYY-MM-DD.log   # Real-time tailed log file (mount to /var/log/mmdvm in Docker)
+│   ├── MMDVM.ini              # Clean default MMDVMHost config (ZUMspot-USB + local MQTT)
+│   ├── YSFGateway.ini         # Clean default YSFGateway config (127.0.0.1:3200/4200)
+│   ├── P25Gateway.ini         # Clean default P25Gateway config (127.0.0.1:32010/42020)
+│   ├── NXDNGateway.ini        # Clean default NXDNGateway config (127.0.0.1:14020/14021)
+│   └── CrossMode.ini          # Clean default Cross-Mode bridges (all disabled)
 ├── docker/
-│   ├── Dockerfile             # Multi-stage Debian bookworm-slim image (no systemd / no sudo)
-│   ├── supervisord.conf       # Manages mmdvmhost + uvicorn backend.main:app
-│   └── docker-compose.yml     # Ready-to-run compose stack with volume & modem pass-through
+│   ├── Dockerfile             # Compiles MMDVMHost, YSFGateway, P25Gateway & NXDNGateway
+│   ├── entrypoint.sh          # Seeds clean default configs into fresh volumes on startup
+│   ├── mosquitto.conf         # Loopback-only 127.0.0.1:1883 MQTT broker for g4klx daemons
+│   ├── supervisord.conf       # Manages mosquitto, dockstar-web, MMDVMHost & all gateways
+│   └── docker-compose.yml     # TrueNAS SCALE & Docker Compose stack with USB pass-through
 └── src/                       # Dark-mode web dashboard compiled to dist/ for FastAPI`;
 
 export function ArchitectureView() {
   const [files, setFiles] = useState<ProjectFileItem[]>([]);
-  const [selectedKey, setSelectedKey] = useState<string>('backend/main.py');
+  const [selectedKey, setSelectedKey] = useState<string>('docker/Dockerfile');
   const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState(false);
 

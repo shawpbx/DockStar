@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react';
-import { Code2, Eye, EyeOff, RotateCw, Save } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Code2, Eye, EyeOff, RefreshCw, RotateCw, Save, Usb } from 'lucide-react';
 import type {
   DmrNetworkConfig,
   MmdvmConfig,
   MmdvmConfigSavePayload,
   ModeToggles,
   ModemConfig,
+  UsbSerialDevice,
 } from '../types';
 
 interface ConfigEditorViewProps {
@@ -315,6 +316,32 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
   const [saving, setSaving] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [usbDevices, setUsbDevices] = useState<UsbSerialDevice[]>([]);
+  const [usbBusMounted, setUsbBusMounted] = useState(false);
+  const [scanningUsb, setScanningUsb] = useState(false);
+  const [usbScanError, setUsbScanError] = useState<string | null>(null);
+
+  const scanUsbDevices = useCallback(async () => {
+    setScanningUsb(true);
+    setUsbScanError(null);
+    try {
+      const res = await fetch('/api/modem/devices');
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      setUsbDevices(Array.isArray(data.devices) ? data.devices : []);
+      setUsbBusMounted(Boolean(data.usbBusMounted));
+    } catch {
+      setUsbScanError('Unable to scan USB serial ports.');
+    } finally {
+      setScanningUsb(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void scanUsbDevices();
+  }, [scanUsbDevices]);
 
   useEffect(() => {
     if (config) {
@@ -444,7 +471,7 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
       return;
     }
     const cleanedPort = form.modem.uartPort.trim();
-    if (!/^\/dev\/[a-zA-Z0-9._/-]{1,60}$/.test(cleanedPort) || cleanedPort.includes('..')) {
+    if (!/^\/dev\/[a-zA-Z0-9._:/+-]{1,180}$/.test(cleanedPort) || cleanedPort.includes('..')) {
       setValidationError('Modem UART Port must be a valid Linux device path under /dev/ (e.g. /dev/ttyACM0).');
       return;
     }
@@ -807,7 +834,13 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
                 className="w-full h-10 px-3 font-mono text-sm bg-[#0B1018] border border-[#243247] rounded-md text-slate-100 focus:outline-none focus:border-cyan-500"
               />
               <datalist id="mmdvm-uart-ports">
-                {COMMON_PORTS.map((port) => (
+                {Array.from(
+                  new Set([
+                    ...usbDevices.map((d) => d.path),
+                    ...usbDevices.flatMap((d) => (d.byIdPath ? [d.byIdPath] : [])),
+                    ...COMMON_PORTS,
+                  ]),
+                ).map((port) => (
                   <option key={port} value={port} />
                 ))}
               </datalist>
@@ -827,6 +860,99 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
                 ))}
               </select>
             </label>
+          </div>
+
+          {/* Attached Host USB / Serial Modem Scanner */}
+          <div className="border border-[#1F2A3C] bg-[#0B1018] rounded-md overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-[#1F2A3C] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Usb className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
+                <span className="text-xs font-medium text-slate-200">Detected USB / Serial Devices</span>
+                <span className="text-xs text-slate-500 font-mono">
+                  {usbBusMounted ? '/dev/bus/usb mounted' : 'container /dev scan'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void scanUsbDevices()}
+                disabled={scanningUsb}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border border-[#243247] bg-[#111722] text-slate-200 hover:bg-[#192232] disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                <RefreshCw className={`h-3 w-3 text-cyan-400 ${scanningUsb ? 'animate-spin' : ''}`} />
+                <span>{scanningUsb ? 'Scanning...' : 'Scan USB'}</span>
+              </button>
+            </div>
+
+            {usbScanError ? (
+              <div className="px-4 py-3 text-xs text-rose-300">{usbScanError}</div>
+            ) : usbDevices.length === 0 ? (
+              <div className="px-4 py-3 text-xs text-slate-400 leading-relaxed">
+                No USB serial modems detected under <span className="font-mono text-slate-300">/dev/ttyACM*</span> or{' '}
+                <span className="font-mono text-slate-300">/dev/ttyUSB*</span>. Connect your ZUMspot-USB and pass it
+                through in <span className="font-mono text-slate-300">docker-compose.yml</span> via{' '}
+                <span className="font-mono text-slate-300">devices: [&quot;/dev/ttyACM0:/dev/ttyACM0&quot;]</span>.
+              </div>
+            ) : (
+              <div className="divide-y divide-[#1F2A3C]">
+                {usbDevices.map((device) => {
+                  const usingPath = form.modem.uartPort === device.path;
+                  const usingById = Boolean(device.byIdPath && form.modem.uartPort === device.byIdPath);
+                  return (
+                    <div
+                      key={device.path}
+                      className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                          <span className="text-xs font-medium text-slate-100">{device.label}</span>
+                          <span
+                            className={`text-xs font-mono ${
+                              device.accessible ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                          >
+                            {device.accessible ? 'Read/Write OK' : 'Permission Denied'}
+                          </span>
+                          {device.simulated && (
+                            <span className="text-xs text-amber-400">Mock Mode</span>
+                          )}
+                        </div>
+                        <div className="font-mono text-xs text-slate-400 truncate">
+                          {device.path}
+                          {device.byIdPath ? ` · ${device.byIdPath}` : ''}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => updateModem('uartPort', device.path)}
+                          className={`px-2.5 py-1 text-xs font-mono rounded border transition-colors whitespace-nowrap ${
+                            usingPath
+                              ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-300'
+                              : 'border-[#243247] bg-[#111722] text-slate-200 hover:bg-[#192232]'
+                          }`}
+                        >
+                          {usingPath ? 'Selected' : `Use ${device.path}`}
+                        </button>
+                        {device.byIdPath && (
+                          <button
+                            type="button"
+                            onClick={() => updateModem('uartPort', device.byIdPath!)}
+                            className={`px-2.5 py-1 text-xs font-mono rounded border transition-colors whitespace-nowrap ${
+                              usingById
+                                ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-300'
+                                : 'border-[#243247] bg-[#111722] text-slate-300 hover:text-slate-100 hover:bg-[#192232]'
+                            }`}
+                          >
+                            {usingById ? 'Using by-id' : 'Use by-id'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Timing, Frequency Offsets & Audio/RF Levels */}

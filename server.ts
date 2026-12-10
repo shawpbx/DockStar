@@ -20,7 +20,8 @@ const MMDVM_LOG_DIR = path.resolve(ROOT_DIR, process.env.MMDVM_LOG_DIR || './log
 const SUPERVISOR_PROGRAM = process.env.SUPERVISOR_PROGRAM || 'mmdvmhost';
 
 const CALLSIGN_RE = /^[A-Z0-9/-]{3,12}$/;
-const UART_PORT_RE = /^\/dev\/[a-zA-Z0-9._/-]{1,60}$/;
+const UART_PORT_RE = /^\/dev\/[a-zA-Z0-9._:/+-]{1,180}$/;
+const SERIAL_DEV_NAME_RE = /^(ttyACM|ttyUSB|ttyAMA)\d+$/;
 const HOST_RE = /^[a-zA-Z0-9.-]{1,128}$/;
 const ALLOWED_BAUD_RATES = new Set([9600, 19200, 38400, 57600, 115200, 230400, 460800]);
 const PROGRAM_RE = /^[a-zA-Z0-9_-]{1,32}$/;
@@ -389,7 +390,7 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
   if (protocol !== 'uart' && protocol !== 'i2c') {
     throw new Error('Modem protocol must be either uart or i2c.');
   }
-  const uartPort = sanitizeIniString(modemRaw.uartPort ?? '/dev/ttyACM0', 64);
+  const uartPort = sanitizeIniString(modemRaw.uartPort ?? '/dev/ttyACM0', 185);
   if (!UART_PORT_RE.test(uartPort) || uartPort.includes('..')) {
     throw new Error('Modem UART Port must be a valid Linux device path under /dev/ (e.g. /dev/ttyACM0).');
   }
@@ -1061,6 +1062,134 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({ detail: err instanceof Error ? err.message : 'Invalid MMDVM.ini configuration' });
     }
+  });
+
+  // 5b. Scan attached USB / UART serial modem devices (pure filesystem, no shell commands)
+  const readSysfsText = (filePath: string): string | null => {
+    try {
+      const raw = fs.readFileSync(filePath, 'utf-8').replace(/[\x00-\x1f\x7f]/g, '').trim();
+      return raw ? raw.slice(0, 80) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const lookupUsbSysfsMetadata = (devName: string): { manufacturer: string | null; product: string | null } => {
+    if (!SERIAL_DEV_NAME_RE.test(devName)) {
+      return { manufacturer: null, product: null };
+    }
+    const sysDevice = path.join('/sys/class/tty', devName, 'device');
+    let resolvedSys: string;
+    try {
+      resolvedSys = fs.realpathSync(sysDevice);
+    } catch {
+      return { manufacturer: null, product: null };
+    }
+    const candidates = [path.dirname(resolvedSys), path.dirname(path.dirname(resolvedSys))];
+    for (const candidate of candidates) {
+      const manufacturer = readSysfsText(path.join(candidate, 'manufacturer'));
+      const product = readSysfsText(path.join(candidate, 'product'));
+      if (manufacturer || product) {
+        return { manufacturer, product };
+      }
+    }
+    return { manufacturer: null, product: null };
+  };
+
+  app.get('/api/modem/devices', (_req: Request, res: Response) => {
+    const byIdMap = new Map<string, string>();
+    const byIdDir = '/dev/serial/by-id';
+    try {
+      if (fs.existsSync(byIdDir)) {
+        for (const name of fs.readdirSync(byIdDir).sort()) {
+          const fullById = path.join(byIdDir, name);
+          try {
+            const resolved = fs.realpathSync(fullById);
+            if (path.dirname(resolved) === '/dev' && SERIAL_DEV_NAME_RE.test(path.basename(resolved))) {
+              byIdMap.set(resolved, fullById);
+            }
+          } catch {
+            // Skip broken symlinks
+          }
+        }
+      }
+    } catch {
+      // /dev/serial/by-id unavailable
+    }
+
+    const devices: Array<{
+      path: string;
+      byIdPath: string | null;
+      label: string;
+      manufacturer: string | null;
+      product: string | null;
+      accessible: boolean;
+      simulated: boolean;
+    }> = [];
+
+    try {
+      if (fs.existsSync('/dev')) {
+        for (const name of fs.readdirSync('/dev').sort()) {
+          if (!SERIAL_DEV_NAME_RE.test(name)) continue;
+          const devPath = `/dev/${name}`;
+          const { manufacturer, product } = lookupUsbSysfsMetadata(name);
+          const byIdPath = byIdMap.get(devPath) ?? null;
+
+          let label: string;
+          if (product && manufacturer) {
+            label = `${manufacturer} ${product}`;
+          } else if (product) {
+            label = product;
+          } else if (byIdPath) {
+            label = path.basename(byIdPath).replace(/^usb-/, '').replace(/_/g, ' ');
+          } else if (name.startsWith('ttyACM')) {
+            label = `USB CDC-ACM Modem (${name})`;
+          } else if (name.startsWith('ttyUSB')) {
+            label = `USB Serial Adapter (${name})`;
+          } else {
+            label = `UART Serial Device (${name})`;
+          }
+
+          let accessible = false;
+          try {
+            fs.accessSync(devPath, fs.constants.R_OK | fs.constants.W_OK);
+            accessible = true;
+          } catch {
+            accessible = false;
+          }
+
+          devices.push({
+            path: devPath,
+            byIdPath,
+            label,
+            manufacturer,
+            product,
+            accessible,
+            simulated: false,
+          });
+        }
+      }
+    } catch {
+      // Unable to enumerate /dev
+    }
+
+    if (devices.length === 0 && MOCK_MODE) {
+      devices.push({
+        path: '/dev/ttyACM0',
+        byIdPath: '/dev/serial/by-id/usb-STMicroelectronics_MMDVM_HS_ZUMspot-if00',
+        label: 'ZUM Radio ZUMspot-USB (Simulated)',
+        manufacturer: 'ZUM Radio / STMicroelectronics',
+        product: 'ZUMspot-USB ADF7021',
+        accessible: true,
+        simulated: true,
+      });
+    }
+
+    res.json({
+      devices,
+      usbBusMounted: fs.existsSync('/dev/bus/usb'),
+      mockMode: MOCK_MODE,
+    });
   });
 
   // 6. Process Control via supervisorctl (start / stop / restart)

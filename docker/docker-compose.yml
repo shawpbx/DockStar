@@ -6,14 +6,20 @@ services:
     ports:
       - "8000:8000"
     environment:
-      MOCK_MODE: "true"
+      MOCK_MODE: "false"
       MMDVM_INI_PATH: "/etc/mmdvmhost/MMDVM.ini"
       CROSSMODE_INI_PATH: "/etc/mmdvmhost/CrossMode.ini"
       MMDVM_LOG_DIR: "/var/log/mmdvm"
       SUPERVISOR_PROGRAM: "mmdvmhost"
+    group_add:
+      - dialout
+    devices:
+      - "/dev/ttyACM0:/dev/ttyACM0"
+      - "/dev/bus/usb:/dev/bus/usb"
     volumes:
       - dockstar_config:/etc/mmdvmhost
       - dockstar_logs:/var/log/mmdvm
+      - /run/udev:/run/udev:ro
 
 volumes:
   dockstar_config: {}

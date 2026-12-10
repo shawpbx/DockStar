@@ -59,6 +59,16 @@ export interface ModemConfig {
   rfLevel: number;
 }
 
+export interface UsbSerialDevice {
+  path: string;
+  byIdPath: string | null;
+  label: string;
+  manufacturer: string | null;
+  product: string | null;
+  accessible: boolean;
+  simulated?: boolean;
+}
+
 export interface DmrNetworkConfig {
   type: 'Direct' | 'Gateway';
   remoteAddress: string;

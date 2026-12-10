@@ -41,7 +41,8 @@ STATIC_DIR = Path(os.getenv("DOCKSTAR_STATIC_DIR", "./dist")).resolve()
 
 # Strict validation regexes
 CALLSIGN_RE = re.compile(r"^[A-Z0-9/-]{3,12}$")
-UART_PORT_RE = re.compile(r"^/dev/[a-zA-Z0-9._/-]{1,60}$")
+UART_PORT_RE = re.compile(r"^/dev/[a-zA-Z0-9._:/+-]{1,180}$")
+SERIAL_DEV_NAME_RE = re.compile(r"^(ttyACM|ttyUSB|ttyAMA)\d+$")
 HOST_RE = re.compile(r"^[a-zA-Z0-9.-]{1,128}$")
 ALLOWED_BAUD_RATES = {9600, 19200, 38400, 57600, 115200, 230400, 460800}
 ALLOWED_ACTIONS = {"start", "stop", "restart"}
@@ -102,7 +103,7 @@ class ModemConfig(BaseModel):
     """MMDVM [Modem] section (defaults to ZUM Radio ZUMspot-USB)."""
 
     protocol: Literal["uart", "i2c"] = "uart"
-    uartPort: str = Field("/dev/ttyACM0", min_length=6, max_length=64)
+    uartPort: str = Field("/dev/ttyACM0", min_length=6, max_length=185)
     uartSpeed: int = Field(115200)
     rxInvert: bool = False
     txInvert: bool = False
@@ -704,6 +705,120 @@ async def api_get_config():
 async def api_update_config(payload: MmdvmConfigPayload):
     write_config_preserving_comments(payload)
     return {"ok": True, "config": read_config_dict()}
+
+
+def _read_sysfs_text(file_path: Path) -> Optional[str]:
+    try:
+        if file_path.is_file():
+            raw = file_path.read_text(encoding="utf-8", errors="ignore").strip()
+            cleaned = re.sub(r"[\x00-\x1f\x7f]", "", raw).strip()
+            return cleaned[:80] if cleaned else None
+    except OSError:
+        return None
+    return None
+
+
+def _lookup_usb_sysfs_metadata(dev_name: str) -> tuple[Optional[str], Optional[str]]:
+    if not SERIAL_DEV_NAME_RE.match(dev_name):
+        return (None, None)
+    sys_device = Path("/sys/class/tty") / dev_name / "device"
+    if not sys_device.exists():
+        return (None, None)
+    try:
+        resolved_sys = sys_device.resolve(strict=True)
+    except OSError:
+        return (None, None)
+
+    for candidate in (resolved_sys.parent, resolved_sys.parent.parent):
+        manufacturer = _read_sysfs_text(candidate / "manufacturer")
+        product = _read_sysfs_text(candidate / "product")
+        if manufacturer or product:
+            return (manufacturer, product)
+    return (None, None)
+
+
+def scan_usb_serial_devices() -> dict:
+    """Enumerate host-attached USB/UART serial modems safely via /dev and /sys."""
+    dev_root = Path("/dev")
+    by_id_dir = Path("/dev/serial/by-id")
+    by_id_map: dict[str, str] = {}
+
+    if by_id_dir.is_dir():
+        try:
+            for entry in sorted(by_id_dir.iterdir(), key=lambda p: p.name):
+                try:
+                    resolved = entry.resolve(strict=True)
+                except OSError:
+                    continue
+                if resolved.parent == dev_root and SERIAL_DEV_NAME_RE.match(resolved.name):
+                    by_id_map[str(resolved)] = str(entry)
+        except OSError:
+            pass
+
+    discovered_paths: list[Path] = []
+    if dev_root.is_dir():
+        try:
+            for entry in sorted(dev_root.iterdir(), key=lambda p: p.name):
+                if SERIAL_DEV_NAME_RE.match(entry.name):
+                    discovered_paths.append(entry)
+        except OSError:
+            pass
+
+    devices: list[dict] = []
+    for dev_path in discovered_paths:
+        dev_str = str(dev_path)
+        manufacturer, product = _lookup_usb_sysfs_metadata(dev_path.name)
+        by_id_path = by_id_map.get(dev_str)
+
+        if product and manufacturer:
+            label = f"{manufacturer} {product}"
+        elif product:
+            label = product
+        elif by_id_path:
+            label = Path(by_id_path).name.replace("usb-", "").replace("_", " ")
+        elif dev_path.name.startswith("ttyACM"):
+            label = f"USB CDC-ACM Modem ({dev_path.name})"
+        elif dev_path.name.startswith("ttyUSB"):
+            label = f"USB Serial Adapter ({dev_path.name})"
+        else:
+            label = f"UART Serial Device ({dev_path.name})"
+
+        accessible = os.access(dev_str, os.R_OK | os.W_OK)
+        devices.append(
+            {
+                "path": dev_str,
+                "byIdPath": by_id_path,
+                "label": label,
+                "manufacturer": manufacturer,
+                "product": product,
+                "accessible": accessible,
+                "simulated": False,
+            }
+        )
+
+    if not devices and MOCK_MODE:
+        devices.append(
+            {
+                "path": "/dev/ttyACM0",
+                "byIdPath": "/dev/serial/by-id/usb-STMicroelectronics_MMDVM_HS_ZUMspot-if00",
+                "label": "ZUM Radio ZUMspot-USB (Simulated)",
+                "manufacturer": "ZUM Radio / STMicroelectronics",
+                "product": "ZUMspot-USB ADF7021",
+                "accessible": True,
+                "simulated": True,
+            }
+        )
+
+    return {
+        "devices": devices,
+        "usbBusMounted": Path("/dev/bus/usb").exists(),
+        "mockMode": MOCK_MODE,
+    }
+
+
+@app.get("/api/modem/devices")
+async def api_list_modem_devices():
+    return scan_usb_serial_devices()
 
 
 @app.post("/api/service/{action}")

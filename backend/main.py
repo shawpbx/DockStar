@@ -18,7 +18,6 @@ import asyncio
 import configparser
 import json
 import os
-import random
 import re
 import subprocess
 from datetime import datetime, timezone
@@ -63,24 +62,10 @@ class RuntimeState:
         self.mock_running: bool = True
         self.mock_started_at: datetime = datetime.now(timezone.utc)
         self.active_transmission: Optional[dict] = None
-        self.mock_task: Optional[asyncio.Task] = None
         self.mock_bridges: dict[str, bool] = {b: False for b in ALLOWED_BRIDGES}
 
 
 state = RuntimeState()
-
-MOCK_STATIONS = [
-    ("K0RMX", "3108412", "DMR Slot 2", "DMR", "TG 91", "Net"),
-    ("W7BKR", "3153019", "DMR Slot 2", "DMR", "TG 3100", "Net"),
-    ("N0VLT", "3108904", "DMR Slot 1", "DMR", "TG 3108", "RF"),
-    ("KD9FPL", "3117220", "YSF", "YSF", "US-AmericaLink", "Net"),
-    ("WA6HZN", "3106551", "D-Star", "D-Star", "REF030C", "Net"),
-    ("VE3MTR", "3024118", "DMR Slot 2", "DMR", "TG 91", "Net"),
-    ("K9PQR", "3117892", "P25", "P25", "TG 10200", "Net"),
-    ("W0DSK", "3104829", "DMR Slot 2", "DMR", "TG 31088", "RF"),
-    ("AA4LNK", "3112044", "NXDN", "NXDN", "TG 65000", "Net"),
-    ("G4TKR", "2351904", "DMR Slot 2", "DMR", "TG 91", "Net"),
-]
 
 
 # ---------------------------------------------------------------------------
@@ -410,7 +395,7 @@ def write_config_preserving_comments(payload: MmdvmConfigPayload) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Log File Helpers & Mock Traffic Generator
+# Log File Helpers
 # ---------------------------------------------------------------------------
 def get_today_log_path() -> Path:
     MMDVM_LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -427,37 +412,6 @@ def append_log_line(line: str) -> None:
     log_path = get_today_log_path()
     with log_path.open("a", encoding="utf-8") as fh:
         fh.write(line + "\n")
-
-
-def emit_mock_qso_lines() -> list[str]:
-    """Generate a realistic pair of MMDVM log lines (start + end) and append to today's log."""
-    callsign, dmr_id, mode_label, mode_group, target, source = random.choice(MOCK_STATIONS)
-    duration = round(random.uniform(3.2, 24.8), 1)
-    ber = round(random.uniform(0.1, 2.4), 1)
-    loss = 0 if random.random() > 0.2 else random.randint(1, 3)
-    src_str = "RF" if source == "RF" else "network"
-    ts = format_mmdvm_timestamp()
-
-    if mode_group == "DMR":
-        start_line = f"M: {ts} {mode_label}, received {src_str} voice header from {callsign} ({dmr_id}) to {target}"
-        loss_part = f", {loss}% packet loss" if src_str == "network" else ""
-        end_line = f"M: {ts} {mode_label}, received {src_str} end of voice transmission from {callsign} ({dmr_id}) to {target}, {duration} seconds{loss_part}, BER: {ber}%"
-    elif mode_group == "YSF":
-        start_line = f"M: {ts} YSF, received {src_str} data from {callsign:<10} to {target:<10} at W0DSK"
-        end_line = f"M: {ts} YSF, received {src_str} end of transmission from {callsign:<10} to {target:<10}, {duration} seconds, {loss}% packet loss, BER: {ber}%"
-    elif mode_group == "D-Star":
-        start_line = f"M: {ts} D-Star, received {src_str} header from {callsign:<8}/5100 to CQCQCQ   via {target}"
-        end_line = f"M: {ts} D-Star, received {src_str} end of transmission from {callsign:<8}/5100 to {target}, {duration} seconds, {loss}% packet loss, BER: {ber}%"
-    elif mode_group == "P25":
-        start_line = f"M: {ts} P25, received {src_str} transmission from {callsign} to {target}"
-        end_line = f"M: {ts} P25, received {src_str} end of transmission from {callsign} to {target}, {duration} seconds, {loss}% packet loss, BER: {ber}%"
-    else:
-        start_line = f"M: {ts} NXDN, received {src_str} voice header from {callsign} to {target}"
-        end_line = f"M: {ts} NXDN, received {src_str} end of voice transmission from {callsign} to {target}, {duration} seconds, {loss}% packet loss, BER: {ber}%"
-
-    append_log_line(start_line)
-    append_log_line(end_line)
-    return [start_line, end_line]
 
 
 def read_recent_entries(limit: int = 100) -> tuple[list[dict], list[str], Optional[dict]]:
@@ -574,34 +528,6 @@ def run_supervisor_action(action: Literal["start", "stop", "restart"]) -> dict:
         }
     except FileNotFoundError as exc:
         raise HTTPException(status_code=503, detail="supervisorctl is not available in this container") from exc
-
-
-# ---------------------------------------------------------------------------
-# Background Mock Generator Lifecycle
-# ---------------------------------------------------------------------------
-async def _mock_traffic_loop() -> None:
-    while True:
-        await asyncio.sleep(random.uniform(7.0, 14.0))
-        if state.mock_running:
-            emit_mock_qso_lines()
-
-
-@app.on_event("startup")
-async def on_startup() -> None:
-    log_path = get_today_log_path()
-    if MOCK_MODE:
-        if not log_path.exists() or log_path.stat().st_size == 0:
-            ts = format_mmdvm_timestamp()
-            append_log_line(f"I: {ts} Starting MMDVMHost-20260401_DockStar (MOCK_MODE=true)")
-            for _ in range(5):
-                emit_mock_qso_lines()
-        state.mock_task = asyncio.create_task(_mock_traffic_loop())
-
-
-@app.on_event("shutdown")
-async def on_shutdown() -> None:
-    if state.mock_task:
-        state.mock_task.cancel()
 
 
 # ---------------------------------------------------------------------------
@@ -1151,16 +1077,6 @@ async def api_crossmode_service(
 ):
     status = _control_bridge_service(bridge, action)
     return {"ok": True, "bridge": bridge, "action": action, "process": status, "crossmode": read_crossmode_dict()}
-
-
-@app.post("/api/mock/simulate")
-async def api_mock_simulate():
-    if not MOCK_MODE:
-        raise HTTPException(status_code=403, detail="Simulation endpoint requires MOCK_MODE=true")
-    if not state.mock_running:
-        raise HTTPException(status_code=409, detail="MMDVMHost is stopped; start the service first")
-    lines = emit_mock_qso_lines()
-    return {"ok": True, "lines": lines}
 
 
 # Serve compiled frontend when running inside Docker

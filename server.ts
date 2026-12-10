@@ -67,30 +67,6 @@ export interface HeardEntry {
   rawLine: string;
 }
 
-interface MockStation {
-  callsign: string;
-  dmrId: string;
-  modeLabel: string;
-  modeGroup: 'DMR' | 'YSF' | 'D-Star' | 'P25' | 'NXDN';
-  target: string;
-  source: 'RF' | 'Net';
-}
-
-const MOCK_STATIONS: MockStation[] = [
-  { callsign: 'K0RMX', dmrId: '3108412', modeLabel: 'DMR Slot 2', modeGroup: 'DMR', target: 'TG 91', source: 'Net' },
-  { callsign: 'W7BKR', dmrId: '3153019', modeLabel: 'DMR Slot 2', modeGroup: 'DMR', target: 'TG 3100', source: 'Net' },
-  { callsign: 'N0VLT', dmrId: '3108904', modeLabel: 'DMR Slot 1', modeGroup: 'DMR', target: 'TG 3108', source: 'RF' },
-  { callsign: 'KD9FPL', dmrId: '3117220', modeLabel: 'YSF', modeGroup: 'YSF', target: 'US-AmericaLink', source: 'Net' },
-  { callsign: 'WA6HZN', dmrId: '3106551', modeLabel: 'D-Star', modeGroup: 'D-Star', target: 'REF030C', source: 'Net' },
-  { callsign: 'VE3MTR', dmrId: '3024118', modeLabel: 'DMR Slot 2', modeGroup: 'DMR', target: 'TG 91', source: 'Net' },
-  { callsign: 'K9PQR', dmrId: '3117892', modeLabel: 'P25', modeGroup: 'P25', target: 'TG 10200', source: 'Net' },
-  { callsign: 'W0DSK', dmrId: '3104829', modeLabel: 'DMR Slot 2', modeGroup: 'DMR', target: 'TG 31088', source: 'RF' },
-  { callsign: 'AA4LNK', dmrId: '3112044', modeLabel: 'NXDN', modeGroup: 'NXDN', target: 'TG 65000', source: 'Net' },
-  { callsign: 'G4TKR', dmrId: '2351904', modeLabel: 'DMR Slot 2', modeGroup: 'DMR', target: 'TG 91', source: 'Net' },
-  { callsign: 'DL2MVO', dmrId: '2624910', modeLabel: 'DMR Slot 2', modeGroup: 'DMR', target: 'TG 91', source: 'Net' },
-  { callsign: 'JA1KLP', dmrId: '4401982', modeLabel: 'YSF', modeGroup: 'YSF', target: 'JP-TokyoLink', source: 'Net' },
-];
-
 // ---------------------------------------------------------------------------
 // Authentic MMDVM-YYYY-MM-DD.log Parser (Mirrors backend/mmdvm_parser.py)
 // ---------------------------------------------------------------------------
@@ -808,100 +784,6 @@ function appendLogLineAndBroadcast(line: string) {
   });
 }
 
-function buildMockLines(station: MockStation, duration: number, ber: number, loss: number, startDate: Date, endDate: Date) {
-  const srcStr = station.source === 'RF' ? 'RF' : 'network';
-  const startTs = formatMmdvmTimestamp(startDate);
-  const endTs = formatMmdvmTimestamp(endDate);
-
-  if (station.modeGroup === 'DMR') {
-    const lossPart = srcStr === 'network' ? `, ${loss}% packet loss` : '';
-    return {
-      startLine: `M: ${startTs} ${station.modeLabel}, received ${srcStr} voice header from ${station.callsign} (${station.dmrId}) to ${station.target}`,
-      endLine: `M: ${endTs} ${station.modeLabel}, received ${srcStr} end of voice transmission from ${station.callsign} (${station.dmrId}) to ${station.target}, ${duration.toFixed(1)} seconds${lossPart}, BER: ${ber.toFixed(1)}%`,
-    };
-  }
-  if (station.modeGroup === 'YSF') {
-    const cs = station.callsign.padEnd(10, ' ');
-    const tg = station.target.padEnd(14, ' ');
-    return {
-      startLine: `M: ${startTs} YSF, received ${srcStr} data from ${cs} to ${tg} at W0DSK`,
-      endLine: `M: ${endTs} YSF, received ${srcStr} end of transmission from ${cs} to ${tg}, ${duration.toFixed(1)} seconds, ${loss}% packet loss, BER: ${ber.toFixed(1)}%`,
-    };
-  }
-  if (station.modeGroup === 'D-Star') {
-    const cs = station.callsign.padEnd(8, ' ');
-    return {
-      startLine: `M: ${startTs} D-Star, received ${srcStr} header from ${cs}/5100 to CQCQCQ   via ${station.target}`,
-      endLine: `M: ${endTs} D-Star, received ${srcStr} end of transmission from ${cs}/5100 to ${station.target}, ${duration.toFixed(1)} seconds, ${loss}% packet loss, BER: ${ber.toFixed(1)}%`,
-    };
-  }
-  if (station.modeGroup === 'P25') {
-    return {
-      startLine: `M: ${startTs} P25, received ${srcStr} transmission from ${station.callsign} to ${station.target}`,
-      endLine: `M: ${endTs} P25, received ${srcStr} end of transmission from ${station.callsign} to ${station.target}, ${duration.toFixed(1)} seconds, ${loss}% packet loss, BER: ${ber.toFixed(1)}%`,
-    };
-  }
-  return {
-    startLine: `M: ${startTs} NXDN, received ${srcStr} voice header from ${station.callsign} to ${station.target}`,
-    endLine: `M: ${endTs} NXDN, received ${srcStr} end of voice transmission from ${station.callsign} to ${station.target}, ${duration.toFixed(1)} seconds, ${loss}% packet loss, BER: ${ber.toFixed(1)}%`,
-  };
-}
-
-function triggerSimulatedTransmission(liveKeyupMs = 2400) {
-  const station = MOCK_STATIONS[Math.floor(Math.random() * MOCK_STATIONS.length)];
-  const duration = Number((3.4 + Math.random() * 21.5).toFixed(1));
-  const ber = Number((0.1 + Math.random() * 2.8).toFixed(1));
-  const loss = Math.random() > 0.78 ? Math.floor(1 + Math.random() * 4) : 0;
-  const startDate = new Date();
-  const endDate = new Date(startDate.getTime() + liveKeyupMs);
-
-  const { startLine, endLine } = buildMockLines(station, duration, ber, loss, startDate, endDate);
-  appendLogLineAndBroadcast(startLine);
-
-  if (liveKeyupMs > 0) {
-    setTimeout(() => {
-      if (mockRunning) {
-        appendLogLineAndBroadcast(endLine);
-      }
-    }, liveKeyupMs);
-  } else {
-    appendLogLineAndBroadcast(endLine);
-  }
-
-  return { startLine, endLine };
-}
-
-function seedInitialMockLog() {
-  const logPath = getTodayLogPath();
-  if (fs.existsSync(logPath) && fs.statSync(logPath).size > 0) return;
-
-  const now = Date.now();
-  const initialLines: string[] = [
-    `I: ${formatMmdvmTimestamp(new Date(now - 9 * 60_000))} Starting MMDVMHost-20260401_DockStar (MOCK_MODE=true)`,
-    `I: ${formatMmdvmTimestamp(new Date(now - 9 * 60_000 + 250))} Opened MMDVM modem on virtual bridge (438.8000 MHz)`,
-  ];
-
-  const seedSamples: Array<{ idx: number; agoSec: number; dur: number; ber: number; loss: number }> = [
-    { idx: 0, agoSec: 460, dur: 14.2, ber: 0.3, loss: 0 },
-    { idx: 3, agoSec: 390, dur: 11.8, ber: 0.6, loss: 0 },
-    { idx: 2, agoSec: 315, dur: 8.4, ber: 0.9, loss: 0 },
-    { idx: 4, agoSec: 245, dur: 19.6, ber: 0.2, loss: 0 },
-    { idx: 1, agoSec: 170, dur: 22.1, ber: 1.7, loss: 1 },
-    { idx: 5, agoSec: 110, dur: 6.5, ber: 0.4, loss: 0 },
-    { idx: 6, agoSec: 65, dur: 9.2, ber: 0.5, loss: 0 },
-    { idx: 7, agoSec: 28, dur: 12.9, ber: 0.7, loss: 0 },
-  ];
-
-  for (const s of seedSamples) {
-    const startDate = new Date(now - s.agoSec * 1000);
-    const endDate = new Date(startDate.getTime() + Math.round(s.dur * 1000));
-    const { startLine, endLine } = buildMockLines(MOCK_STATIONS[s.idx], s.dur, s.ber, s.loss, startDate, endDate);
-    initialLines.push(startLine, endLine);
-  }
-
-  fs.writeFileSync(logPath, `${initialLines.join('\n')}\n`, 'utf-8');
-}
-
 function readRecentEntries(limit = 100) {
   const logPath = getTodayLogPath();
   if (!fs.existsSync(logPath)) {
@@ -973,16 +855,6 @@ async function getServiceStatus() {
 }
 
 async function startServer() {
-  if (MOCK_MODE) {
-    seedInitialMockLog();
-    // Periodically generate realistic QSOs in Mock Mode while running
-    setInterval(() => {
-      if (mockRunning && !activeTransmission) {
-        triggerSimulatedTransmission(2400);
-      }
-    }, 11_500);
-  }
-
   const app = express();
   app.use(express.json({ limit: '256kb' }));
 
@@ -1231,21 +1103,7 @@ async function startServer() {
     }
   });
 
-  // 7. Manual Mock QSO Trigger
-  app.post('/api/mock/simulate', (_req: Request, res: Response) => {
-    if (!MOCK_MODE) {
-      res.status(403).json({ detail: 'Simulation requires MOCK_MODE=true' });
-      return;
-    }
-    if (!mockRunning) {
-      res.status(409).json({ detail: 'MMDVMHost is stopped. Start the service to simulate RF/Net traffic.' });
-      return;
-    }
-    const lines = triggerSimulatedTransmission(2200);
-    res.json({ ok: true, ...lines });
-  });
-
-  // 7b. Cross-Mode Configuration & Service Control
+  // 7. Cross-Mode Configuration & Service Control
   app.get('/api/crossmode', async (_req: Request, res: Response) => {
     try {
       res.json(await readCrossModeFromDisk());

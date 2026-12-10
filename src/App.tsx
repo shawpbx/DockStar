@@ -41,7 +41,6 @@ export default function App() {
   const [logError, setLogError] = useState<string | null>(null);
 
   const [serviceBusy, setServiceBusy] = useState(false);
-  const [simulating, setSimulating] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   const pushToast = useCallback((tone: 'success' | 'error', text: string) => {
@@ -172,19 +171,6 @@ export default function App() {
     }
   };
 
-  const handleSimulateQso = async () => {
-    setSimulating(true);
-    try {
-      const res = await fetch('/api/mock/simulate', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Could not simulate transmission');
-      window.setTimeout(() => setSimulating(false), 1800);
-    } catch (err) {
-      setSimulating(false);
-      pushToast('error', err instanceof Error ? err.message : 'Simulation failed');
-    }
-  };
-
   const handleSaveConfig = async (
     payload: MmdvmConfigSavePayload,
     restartAfter: boolean,
@@ -264,10 +250,7 @@ export default function App() {
       <div className="flex-1 min-w-0 flex flex-col">
         <TopBar
           activeTab={activeTab}
-          status={status}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          onSimulateQso={() => void handleSimulateQso()}
-          simulating={simulating}
         />
 
         <main className="flex-1 px-5 lg:px-8 py-6 max-w-[1440px] w-full">
@@ -299,8 +282,6 @@ export default function App() {
               streamState={streamState}
               loading={loadingLogs}
               error={logError}
-              onSimulateQso={() => void handleSimulateQso()}
-              simulating={simulating}
             />
           )}
 

@@ -7,7 +7,21 @@ COPY index.html tsconfig.json vite.config.ts ./
 COPY src ./src
 RUN npm run build
 
-# Stage 2: Debian-based runtime with Python FastAPI + Supervisor (no systemd, no sudo)
+# Stage 2: Compile MMDVMHost from g4klx/MMDVMHost for target architecture (amd64 / arm64)
+FROM debian:bookworm-slim AS mmdvmhost-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    git \
+    libmosquitto-dev \
+    libsamplerate0-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+RUN git clone --depth 1 https://github.com/g4klx/MMDVMHost.git \
+    && cd MMDVMHost \
+    && make -j"$(nproc)"
+
+# Stage 3: Debian-based runtime with MMDVMHost + Python FastAPI + Supervisor (no systemd, no sudo)
 FROM python:3.11-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -23,9 +37,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     supervisor \
     curl \
     usbutils \
+    libmosquitto1 \
+    libsamplerate0 \
+    libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+
+COPY --from=mmdvmhost-builder /src/MMDVMHost/MMDVMHost /usr/local/bin/MMDVMHost
+RUN chmod +x /usr/local/bin/MMDVMHost
 
 COPY backend/requirements.txt ./backend/requirements.txt
 RUN pip install --no-cache-dir -r ./backend/requirements.txt
@@ -36,7 +56,8 @@ COPY config/MMDVM.ini /etc/mmdvmhost/MMDVM.ini
 COPY config/CrossMode.ini /etc/mmdvmhost/CrossMode.ini
 COPY docker/supervisord.conf /etc/supervisor/supervisord.conf
 
-RUN mkdir -p /var/log/mmdvm /var/log/supervisor
+RUN sed -i 's|^FilePath=.*|FilePath=/var/log/mmdvm|' /etc/mmdvmhost/MMDVM.ini \
+    && mkdir -p /var/log/mmdvm /var/log/supervisor
 
 EXPOSE 8000
 

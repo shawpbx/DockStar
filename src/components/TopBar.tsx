@@ -1,12 +1,9 @@
-import { Menu, Radio } from 'lucide-react';
-import type { NavTab, ServiceStatus } from '../types';
+import { Menu } from 'lucide-react';
+import type { NavTab } from '../types';
 
 interface TopBarProps {
   activeTab: NavTab;
-  status: ServiceStatus | null;
   onOpenMobileMenu: () => void;
-  onSimulateQso: () => void;
-  simulating: boolean;
 }
 
 const TAB_LABELS: Record<NavTab, string> = {
@@ -19,10 +16,7 @@ const TAB_LABELS: Record<NavTab, string> = {
 
 export function TopBar({
   activeTab,
-  status,
   onOpenMobileMenu,
-  onSimulateQso,
-  simulating,
 }: TopBarProps) {
   return (
     <header className="sticky top-0 z-30 h-14 flex items-center justify-between gap-4 px-5 lg:px-8 bg-[#090D14]/95 backdrop-blur-sm border-b border-[#1F2A3C]">
@@ -44,20 +38,6 @@ export function TopBar({
             {TAB_LABELS[activeTab]}
           </h1>
         </div>
-      </div>
-
-      <div className="flex items-center gap-4 shrink-0">
-        {status?.mockMode && (
-          <button
-            type="button"
-            disabled={simulating || !status.running}
-            onClick={onSimulateQso}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-md bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed transition-colors duration-150 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:ring-offset-2 focus-visible:ring-offset-[#090D14]"
-          >
-            <Radio className="h-3.5 w-3.5 shrink-0" />
-            <span>{simulating ? 'Transmitting...' : 'Simulate QSO'}</span>
-          </button>
-        )}
       </div>
     </header>
   );

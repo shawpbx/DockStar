@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Radio, Search } from 'lucide-react';
+import { Search } from 'lucide-react';
 import type { HeardEntry, ModeGroup, ServiceStatus } from '../types';
 
 interface LiveActivityViewProps {
@@ -9,8 +9,6 @@ interface LiveActivityViewProps {
   streamState: 'connecting' | 'connected' | 'reconnecting';
   loading: boolean;
   error: string | null;
-  onSimulateQso: () => void;
-  simulating: boolean;
 }
 
 const MODE_FILTERS: Array<{ id: 'ALL' | ModeGroup; label: string }> = [
@@ -63,8 +61,6 @@ export function LiveActivityView({
   streamState,
   loading,
   error,
-  onSimulateQso,
-  simulating,
 }: LiveActivityViewProps) {
   const [modeFilter, setModeFilter] = useState<'ALL' | ModeGroup>('ALL');
   const [query, setQuery] = useState('');
@@ -309,17 +305,6 @@ export function LiveActivityView({
                         ? 'Incoming RF or network headers will appear here automatically via Server-Sent Events.'
                         : 'Clear the search filter or switch back to All Modes to inspect recent traffic.'}
                     </p>
-                    {entries.length === 0 && status?.mockMode && status.running && (
-                      <button
-                        type="button"
-                        disabled={simulating}
-                        onClick={onSimulateQso}
-                        className="mt-4 inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-md bg-cyan-500 text-slate-950 hover:bg-cyan-400 transition-colors"
-                      >
-                        <Radio className="h-3.5 w-3.5" />
-                        <span>Simulate First Transmission</span>
-                      </button>
-                    )}
                   </td>
                 </tr>
               ) : (

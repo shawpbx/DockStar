@@ -37,9 +37,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="/opt/dockstar"
 CONFIG_DIR="/etc/mmdvmhost"
 LOG_DIR="/var/log/mmdvm"
-BUILD_DIR="$(mktemp -d /tmp/dockstar-build.XXXXXX)"
+# Use /var/tmp (disk-backed) rather than /tmp (often tmpfs in RAM on Debian 13 / Pi OS)
+BUILD_DIR="$(mktemp -d /var/tmp/dockstar-build.XXXXXX)"
+TEMP_SWAP_FILE=""
 
 cleanup() {
+  if [[ -n "${TEMP_SWAP_FILE}" ]]; then
+    swapoff "${TEMP_SWAP_FILE}" 2>/dev/null || true
+    rm -f "${TEMP_SWAP_FILE}"
+  fi
   rm -rf "${BUILD_DIR}"
 }
 trap cleanup EXIT
@@ -48,7 +54,49 @@ log() {
   printf '\n[DockStar] %s\n' "$1"
 }
 
-log "Detected ${PRETTY_NAME:-${OS_ID} ${OS_VERSION_ID}} ($(dpkg --print-architecture))"
+MEM_TOTAL_MB="$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 1024)"
+SWAP_TOTAL_MB="$(awk '/^SwapTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+CPU_CORES="$(nproc 2>/dev/null || echo 1)"
+
+# Reserve ~1 GiB RAM per parallel C++ compile job to avoid cc1plus OOM kills
+if [[ -z "${BUILD_JOBS:-}" ]]; then
+  MEM_JOBS=$(( MEM_TOTAL_MB / 1024 ))
+  if [[ "${MEM_JOBS}" -lt 1 ]]; then
+    MEM_JOBS=1
+  fi
+  if [[ "${MEM_JOBS}" -lt "${CPU_CORES}" ]]; then
+    BUILD_JOBS="${MEM_JOBS}"
+  else
+    BUILD_JOBS="${CPU_CORES}"
+  fi
+fi
+
+ensure_build_swap() {
+  local total_vm_mb=$(( MEM_TOTAL_MB + SWAP_TOTAL_MB ))
+  if [[ "${total_vm_mb}" -ge 2048 ]]; then
+    return 0
+  fi
+  local avail_mb
+  avail_mb="$(df -Pm /var/tmp | awk 'NR==2 {print $4}')"
+  if [[ -z "${avail_mb}" || "${avail_mb}" -lt 1536 ]]; then
+    log "Low memory (${MEM_TOTAL_MB} MiB RAM, ${SWAP_TOTAL_MB} MiB swap) and <1.5 GiB free in /var/tmp — building with -j${BUILD_JOBS}."
+    return 0
+  fi
+  local candidate="${BUILD_DIR}/dockstar-build.swap"
+  log "Low memory detected (${MEM_TOTAL_MB} MiB RAM, ${SWAP_TOTAL_MB} MiB swap) — enabling temporary 1 GiB build swap..."
+  if fallocate -l 1G "${candidate}" 2>/dev/null || dd if=/dev/zero of="${candidate}" bs=1M count=1024 status=none; then
+    chmod 0600 "${candidate}"
+    if mkswap "${candidate}" >/dev/null 2>&1 && swapon "${candidate}" 2>/dev/null; then
+      TEMP_SWAP_FILE="${candidate}"
+      log "Temporary 1 GiB build swap active (will be removed automatically when install finishes)."
+    else
+      rm -f "${candidate}"
+      log "Could not activate temporary swap (normal in containers/VMs) — proceeding safely with -j${BUILD_JOBS}."
+    fi
+  fi
+}
+
+log "Detected ${PRETTY_NAME:-${OS_ID} ${OS_VERSION_ID}} ($(dpkg --print-architecture), ${MEM_TOTAL_MB} MiB RAM, ${CPU_CORES} cores, build jobs: ${BUILD_JOBS})"
 
 # ---------------------------------------------------------------------------
 # 1. System Build & Runtime Dependencies
@@ -172,11 +220,13 @@ build_make_target() {
   if [[ -f Makefile ]] && grep -q '^GitVersion\.h:' Makefile; then
     make GitVersion.h
   fi
-  make -j"$(nproc)"
+  make -j"${BUILD_JOBS}"
   popd >/dev/null
 }
 
-log "Building MMDVMHost..."
+ensure_build_swap
+
+log "Building MMDVMHost (jobs: ${BUILD_JOBS})..."
 git clone --depth 1 https://github.com/g4klx/MMDVMHost.git "${BUILD_DIR}/MMDVMHost"
 build_make_target "${BUILD_DIR}/MMDVMHost"
 install_compiled_binary "${BUILD_DIR}/MMDVMHost" "MMDVMHost" "MMDVMHost" "MMDVM-Host"
@@ -261,7 +311,11 @@ python3 -m venv "${INSTALL_DIR}/venv"
 log "Building DockStar web interface..."
 pushd "${INSTALL_DIR}" >/dev/null
 npm install --no-audit --no-fund --legacy-peer-deps
-npm run build
+if [[ "${MEM_TOTAL_MB}" -lt 2048 ]]; then
+  NODE_OPTIONS="--max-old-space-size=768" npm run build
+else
+  npm run build
+fi
 popd >/dev/null
 
 chown -R dockstar:mmdvm "${INSTALL_DIR}"

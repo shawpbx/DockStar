@@ -1,6 +1,6 @@
 export type ModeGroup = 'DMR' | 'YSF' | 'D-Star' | 'P25' | 'NXDN';
 
-export type NavTab = 'live' | 'config' | 'crossmode' | 'logs' | 'docker';
+export type NavTab = 'live' | 'config' | 'crossmode' | 'logs' | 'install';
 
 export interface HeardEntry {
   id: string;

@@ -1,14 +1,15 @@
 """
 DockStar FastAPI Backend
 
-Container-native MMDVM digital voice hotspot dashboard backend designed for
-Debian Docker environments (uses supervisorctl instead of systemd/sudo).
+Native Linux MMDVM digital voice hotspot dashboard backend for
+Raspberry Pi 4/5 (Raspberry Pi OS 12/13) and Debian 12/13 (managed via systemd).
 
 Environment variables:
-  MOCK_MODE=true|false        Enable simulated MMDVMHost process & log traffic
+  MOCK_MODE=true|false        Enable simulated MMDVMHost process & log control
   MMDVM_INI_PATH              Path to MMDVM.ini (default: ./config/MMDVM.ini)
   MMDVM_LOG_DIR               Directory for MMDVM-YYYY-MM-DD.log (default: ./logs)
-  SUPERVISOR_PROGRAM          Supervisor program name (default: mmdvmhost)
+  MMDVM_STDOUT_LOG            Fallback stdout log from mmdvmhost.service
+  MMDVM_SERVICE               systemd unit name (default: mmdvmhost.service)
   DOCKSTAR_STATIC_DIR         Optional built frontend directory (default: ./dist)
 """
 
@@ -19,7 +20,9 @@ import configparser
 import json
 import os
 import re
+import shutil
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncGenerator, Literal, Optional
@@ -31,15 +34,17 @@ from pydantic import BaseModel, Field, field_validator
 
 from backend.mmdvm_parser import HeardEntry, parse_mmdvm_line
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MOCK_MODE = os.getenv("MOCK_MODE", "true").lower() in {"1", "true", "yes", "on"}
 MMDVM_INI_PATH = Path(os.getenv("MMDVM_INI_PATH", "./config/MMDVM.ini")).resolve()
 CROSSMODE_INI_PATH = Path(os.getenv("CROSSMODE_INI_PATH", "./config/CrossMode.ini")).resolve()
 MMDVM_LOG_DIR = Path(os.getenv("MMDVM_LOG_DIR", "./logs")).resolve()
-MMDVM_STDOUT_LOG = Path(os.getenv("MMDVM_STDOUT_LOG", "/var/log/supervisor/mmdvmhost.out.log"))
-SUPERVISOR_PROGRAM = os.getenv("SUPERVISOR_PROGRAM", "mmdvmhost")
+MMDVM_STDOUT_LOG = Path(os.getenv("MMDVM_STDOUT_LOG", "/var/log/mmdvm/mmdvmhost-stdout.log"))
+_raw_service = os.getenv("MMDVM_SERVICE", "mmdvmhost.service").strip()
+MMDVM_SERVICE = _raw_service if _raw_service.endswith(".service") else f"{_raw_service}.service"
 STATIC_DIR = Path(os.getenv("DOCKSTAR_STATIC_DIR", "./dist")).resolve()
 
-# Strict validation regexes
+# Strict validation regexes & allowlists
 CALLSIGN_RE = re.compile(r"^[A-Z0-9/-]{3,12}$")
 UART_PORT_RE = re.compile(r"^/dev/[a-zA-Z0-9._:/+-]{1,180}$")
 SERIAL_DEV_NAME_RE = re.compile(r"^(ttyACM|ttyUSB|ttyAMA)\d+$")
@@ -47,10 +52,37 @@ HOST_RE = re.compile(r"^[a-zA-Z0-9.-]{1,128}$")
 ALLOWED_BAUD_RATES = {9600, 19200, 38400, 57600, 115200, 230400, 460800}
 ALLOWED_ACTIONS = {"start", "stop", "restart"}
 ALLOWED_BRIDGES = ("ysf2dmr", "dmr2ysf", "ysf2p25", "ysf2nxdn", "dmr2nxdn")
-ALLOWED_PROGRAM_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+ALLOWED_SYSTEMD_UNITS = {
+    "mmdvmhost.service",
+    "ysfgateway.service",
+    "p25gateway.service",
+    "nxdngateway.service",
+    "ysf2dmr.service",
+    "dmr2ysf.service",
+    "ysf2p25.service",
+    "ysf2nxdn.service",
+    "dmr2nxdn.service",
+}
 
-if not ALLOWED_PROGRAM_RE.match(SUPERVISOR_PROGRAM):
-    raise ValueError("Invalid SUPERVISOR_PROGRAM name")
+if MMDVM_SERVICE not in ALLOWED_SYSTEMD_UNITS:
+    raise ValueError(f"Unsupported MMDVM_SERVICE unit: {MMDVM_SERVICE}")
+
+INSPECTABLE_FILES: list[tuple[str, str, str]] = [
+    ("install.sh", "bash", "install.sh"),
+    ("systemd/dockstar-web.service", "ini", "systemd/dockstar-web.service"),
+    ("systemd/mmdvmhost.service", "ini", "systemd/mmdvmhost.service"),
+    ("systemd/ysfgateway.service", "ini", "systemd/ysfgateway.service"),
+    ("systemd/p25gateway.service", "ini", "systemd/p25gateway.service"),
+    ("systemd/nxdngateway.service", "ini", "systemd/nxdngateway.service"),
+    ("systemd/dockstar-mosquitto.conf", "text", "systemd/dockstar-mosquitto.conf"),
+    ("config/MMDVM.ini", "ini", "config/MMDVM.ini"),
+    ("config/YSFGateway.ini", "ini", "config/YSFGateway.ini"),
+    ("config/P25Gateway.ini", "ini", "config/P25Gateway.ini"),
+    ("config/NXDNGateway.ini", "ini", "config/NXDNGateway.ini"),
+    ("config/CrossMode.ini", "ini", "config/CrossMode.ini"),
+    ("backend/main.py", "python", "backend/main.py"),
+    ("backend/mmdvm_parser.py", "python", "backend/mmdvm_parser.py"),
+]
 
 app = FastAPI(title="DockStar MMDVM API", version="1.0.0")
 
@@ -492,13 +524,87 @@ def read_recent_entries(limit: int = 100) -> tuple[list[dict], list[str], Option
 
 
 # ---------------------------------------------------------------------------
-# Process Control (supervisorctl — no systemd or sudo)
+# Process Control (systemd / systemctl with strict unit & action allowlist)
 # ---------------------------------------------------------------------------
+def _resolve_systemctl_bin() -> str:
+    return shutil.which("systemctl") or "/usr/bin/systemctl"
+
+
+def _query_systemd_unit(unit: str) -> tuple[bool, str, Optional[int], str]:
+    if unit not in ALLOWED_SYSTEMD_UNITS:
+        raise HTTPException(status_code=400, detail="Unsupported systemd unit")
+
+    systemctl_bin = _resolve_systemctl_bin()
+    proc = subprocess.run(
+        [
+            systemctl_bin,
+            "show",
+            unit,
+            "--property=ActiveState,SubState,ActiveEnterTimestampMonotonic",
+            "--no-pager",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        shell=False,
+    )
+    raw = (proc.stdout or proc.stderr).strip()
+    props: dict[str, str] = {}
+    for line in raw.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+
+    active_state = props.get("ActiveState", "").lower()
+    sub_state = props.get("SubState", "").lower()
+    running = active_state == "active"
+
+    if running:
+        status_label = "RUNNING"
+    elif active_state in {"inactive", "deactivating", "failed"}:
+        status_label = "STOPPED"
+    else:
+        status_label = "UNKNOWN"
+
+    uptime_secs: Optional[int] = None
+    if running:
+        try:
+            enter_us = int(props.get("ActiveEnterTimestampMonotonic", "0"))
+            if enter_us > 0:
+                uptime_secs = max(0, int(time.monotonic() - (enter_us / 1_000_000.0)))
+        except ValueError:
+            uptime_secs = None
+
+    summary = f"{active_state} ({sub_state})" if active_state else raw
+    return running, status_label, uptime_secs, summary
+
+
+def _run_systemctl_control(action: Literal["start", "stop", "restart"], unit: str) -> str:
+    if action not in ALLOWED_ACTIONS:
+        raise HTTPException(status_code=400, detail="Unsupported service action")
+    if unit not in ALLOWED_SYSTEMD_UNITS:
+        raise HTTPException(status_code=400, detail="Unsupported systemd unit")
+
+    systemctl_bin = _resolve_systemctl_bin()
+    cmd = [systemctl_bin, action, unit] if os.geteuid() == 0 else ["sudo", "-n", systemctl_bin, action, unit]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        shell=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"systemctl {action} {unit} failed").strip()
+        raise HTTPException(status_code=500, detail=detail)
+    return (proc.stdout or "").strip()
+
+
 def get_service_status() -> dict:
     if MOCK_MODE:
         uptime_secs = int((datetime.now(timezone.utc) - state.mock_started_at).total_seconds()) if state.mock_running else 0
         return {
-            "program": SUPERVISOR_PROGRAM,
+            "program": MMDVM_SERVICE,
             "state": "RUNNING" if state.mock_running else "STOPPED",
             "running": state.mock_running,
             "uptimeSeconds": uptime_secs,
@@ -509,32 +615,26 @@ def get_service_status() -> dict:
         }
 
     try:
-        proc = subprocess.run(
-            ["supervisorctl", "status", SUPERVISOR_PROGRAM],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            shell=False,
-        )
-        output = (proc.stdout or proc.stderr).strip()
-        running = "RUNNING" in output.upper()
-        status_label = "RUNNING" if running else ("STOPPED" if "STOPPED" in output.upper() else "UNKNOWN")
-        return {
-            "program": SUPERVISOR_PROGRAM,
+        running, status_label, uptime_secs, summary = _query_systemd_unit(MMDVM_SERVICE)
+        result: dict = {
+            "program": MMDVM_SERVICE,
             "state": status_label,
             "running": running,
-            "rawStatus": output,
+            "rawStatus": summary,
             "mockMode": False,
             "logFile": str(get_today_log_path()),
             "iniPath": str(MMDVM_INI_PATH),
             "activeTransmission": state.active_transmission,
         }
+        if uptime_secs is not None:
+            result["uptimeSeconds"] = uptime_secs
+        return result
     except FileNotFoundError:
         return {
-            "program": SUPERVISOR_PROGRAM,
+            "program": MMDVM_SERVICE,
             "state": "UNAVAILABLE",
             "running": False,
-            "rawStatus": "supervisorctl binary not found (enable MOCK_MODE=true for local testing)",
+            "rawStatus": "systemctl binary not found (enable MOCK_MODE=true for local testing)",
             "mockMode": False,
             "logFile": str(get_today_log_path()),
             "iniPath": str(MMDVM_INI_PATH),
@@ -542,7 +642,7 @@ def get_service_status() -> dict:
         }
 
 
-def run_supervisor_action(action: Literal["start", "stop", "restart"]) -> dict:
+def run_service_action(action: Literal["start", "stop", "restart"]) -> dict:
     if action not in ALLOWED_ACTIONS:
         raise HTTPException(status_code=400, detail="Unsupported service action")
 
@@ -551,36 +651,28 @@ def run_supervisor_action(action: Literal["start", "stop", "restart"]) -> dict:
         if action == "start":
             state.mock_running = True
             state.mock_started_at = datetime.now(timezone.utc)
-            append_log_line(f"I: {ts} MMDVMHost-DockStar started via supervisorctl (MOCK_MODE)")
+            append_log_line(f"I: {ts} MMDVMHost-DockStar started via systemd (MOCK_MODE)")
         elif action == "stop":
             state.mock_running = False
             state.active_transmission = None
-            append_log_line(f"I: {ts} MMDVMHost-DockStar stopped via supervisorctl (MOCK_MODE)")
+            append_log_line(f"I: {ts} MMDVMHost-DockStar stopped via systemd (MOCK_MODE)")
         elif action == "restart":
             state.mock_running = True
             state.mock_started_at = datetime.now(timezone.utc)
             state.active_transmission = None
-            append_log_line(f"I: {ts} MMDVMHost-DockStar restarted via supervisorctl (MOCK_MODE)")
+            append_log_line(f"I: {ts} MMDVMHost-DockStar restarted via systemd (MOCK_MODE)")
         return {"ok": True, "action": action, "status": get_service_status()}
 
     try:
-        proc = subprocess.run(
-            ["supervisorctl", action, SUPERVISOR_PROGRAM],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            shell=False,
-        )
-        if proc.returncode != 0:
-            raise HTTPException(status_code=500, detail=(proc.stderr or proc.stdout).strip())
+        output = _run_systemctl_control(action, MMDVM_SERVICE)
         return {
             "ok": True,
             "action": action,
-            "output": proc.stdout.strip(),
+            "output": output,
             "status": get_service_status(),
         }
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=503, detail="supervisorctl is not available in this container") from exc
+        raise HTTPException(status_code=503, detail="systemctl is not available on this host") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -802,7 +894,7 @@ async def api_list_modem_devices():
 
 @app.post("/api/service/{action}")
 async def api_service_control(action: Literal["start", "stop", "restart"]):
-    return run_supervisor_action(action)
+    return run_service_action(action)
 
 
 # ---------------------------------------------------------------------------
@@ -918,17 +1010,9 @@ def _get_bridge_status(bridge: str) -> dict:
     if MOCK_MODE:
         running = bool(state.mock_bridges.get(bridge, False))
         return {"program": bridge, "running": running, "state": "RUNNING" if running else "STOPPED"}
+    unit = f"{bridge}.service"
     try:
-        proc = subprocess.run(
-            ["supervisorctl", "status", bridge],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            shell=False,
-        )
-        out = (proc.stdout or proc.stderr).upper()
-        running = "RUNNING" in out
-        label = "RUNNING" if running else ("STOPPED" if "STOPPED" in out else "UNKNOWN")
+        running, label, _, _ = _query_systemd_unit(unit)
         return {"program": bridge, "running": running, "state": label}
     except FileNotFoundError:
         return {"program": bridge, "running": False, "state": "UNAVAILABLE"}
@@ -946,22 +1030,15 @@ def _control_bridge_service(bridge: str, action: Literal["start", "stop", "resta
             state.mock_bridges[bridge] = False
         else:
             state.mock_bridges[bridge] = True
-        append_log_line(f"I: {ts} supervisorctl {action} {bridge}: ok (MOCK_MODE)")
+        append_log_line(f"I: {ts} systemctl {action} {bridge}.service: ok (MOCK_MODE)")
         return _get_bridge_status(bridge)
 
+    unit = f"{bridge}.service"
     try:
-        proc = subprocess.run(
-            ["supervisorctl", action, bridge],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            shell=False,
-        )
-        if proc.returncode != 0:
-            raise HTTPException(status_code=500, detail=(proc.stderr or proc.stdout).strip())
+        _run_systemctl_control(action, unit)
         return _get_bridge_status(bridge)
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=503, detail="supervisorctl is not available in this container") from exc
+        raise HTTPException(status_code=503, detail="systemctl is not available on this host") from exc
 
 
 def read_crossmode_dict() -> dict:
@@ -1132,7 +1209,30 @@ async def api_crossmode_service(
     return {"ok": True, "bridge": bridge, "action": action, "process": status, "crossmode": read_crossmode_dict()}
 
 
-# Serve compiled frontend when running inside Docker
+@app.get("/api/project-files")
+async def api_project_files():
+    """Return read-only allowlisted installer, systemd, config, and backend source files."""
+    files: list[dict] = []
+    root_prefix = str(PROJECT_ROOT) + os.sep
+    for key, language, rel_path in INSPECTABLE_FILES:
+        resolved = (PROJECT_ROOT / rel_path).resolve()
+        if not str(resolved).startswith(root_prefix):
+            continue
+        if resolved.is_file():
+            raw = resolved.read_text(encoding="utf-8", errors="replace")
+            content = _mask_ini_secrets(raw) if key.endswith(".ini") else raw
+            files.append(
+                {
+                    "key": key,
+                    "label": key,
+                    "language": language,
+                    "content": content,
+                }
+            )
+    return {"files": files}
+
+
+# Serve compiled frontend on native Raspberry Pi / Debian installs
 if STATIC_DIR.exists():
     assets_dir = STATIC_DIR / "assets"
     if assets_dir.exists():

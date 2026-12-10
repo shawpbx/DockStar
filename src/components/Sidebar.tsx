@@ -18,7 +18,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Activity }> = [
   { id: 'config', label: 'Configuration', icon: Sliders },
   { id: 'crossmode', label: 'Cross-Mode', icon: ArrowLeftRight },
   { id: 'logs', label: 'Raw Log', icon: Terminal },
-  { id: 'docker', label: 'Backend & Docker', icon: FileCode2 },
+  { id: 'install', label: 'Install & System', icon: FileCode2 },
 ];
 
 function formatUptime(seconds?: number): string {
@@ -180,7 +180,7 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Process Control via supervisorctl */}
+      {/* Process Control via systemd */}
       <div className="mt-auto p-5 border-t border-[#1F2A3C] space-y-3.5">
         <div className="space-y-1">
           <div className="flex items-center justify-between text-xs">
@@ -198,7 +198,7 @@ export function Sidebar({
           </div>
           {status?.mockMode && (
             <p className="text-[11px] text-slate-500 pt-0.5">
-              Mock Mode active · supervisorctl simulated
+              Mock Mode active · systemd simulated
             </p>
           )}
         </div>

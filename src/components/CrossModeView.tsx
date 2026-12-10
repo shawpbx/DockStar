@@ -198,7 +198,7 @@ export function CrossModeView({
         <div className="min-w-0">
           <h2 className="text-base font-semibold text-slate-100">Cross-Mode Bridges</h2>
           <p className="mt-0.5 text-xs text-slate-400 font-mono truncate">
-            Target file: {crossmode.iniPath} · managed via supervisorctl
+            Target file: {crossmode.iniPath} · managed via systemd
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -287,7 +287,7 @@ export function CrossModeView({
         }}
         className="border border-[#1F2A3C] bg-[#111722] rounded-lg divide-y divide-[#1F2A3C]"
       >
-        {/* Bridge Header + Enable Switch + Direct supervisorctl controls */}
+        {/* Bridge Header + Enable Switch + Direct systemd controls */}
         <div className="p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-3">
@@ -859,7 +859,7 @@ export function CrossModeView({
         {/* Footer Actions */}
         <div className="px-6 py-4 bg-[#0D131D] flex flex-wrap items-center justify-between gap-3 rounded-b-lg">
           <p className="text-xs text-slate-400">
-            Save &amp; Sync starts enabled bridge daemons and stops disabled ones via <span className="font-mono text-slate-300">supervisorctl</span>.
+            Save &amp; Sync starts enabled bridge daemons and stops disabled ones via <span className="font-mono text-slate-300">systemd</span>.
           </p>
           <div className="flex items-center gap-2.5">
             <button

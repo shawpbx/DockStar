@@ -11,7 +11,7 @@ const TAB_LABELS: Record<NavTab, string> = {
   config: 'Configuration',
   crossmode: 'Cross-Mode',
   logs: 'Raw Log',
-  docker: 'Backend & Docker',
+  install: 'Install & System',
 };
 
 export function TopBar({

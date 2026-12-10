@@ -869,7 +869,7 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
                 <Usb className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
                 <span className="text-xs font-medium text-slate-200">Detected USB / Serial Devices</span>
                 <span className="text-xs text-slate-500 font-mono">
-                  {usbBusMounted ? '/dev/bus/usb mounted' : 'container /dev scan'}
+                  {usbBusMounted ? '/dev/bus/usb available' : 'host /dev scan'}
                 </span>
               </div>
               <button
@@ -888,9 +888,10 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
             ) : usbDevices.length === 0 ? (
               <div className="px-4 py-3 text-xs text-slate-400 leading-relaxed">
                 No USB serial modems detected under <span className="font-mono text-slate-300">/dev/ttyACM*</span> or{' '}
-                <span className="font-mono text-slate-300">/dev/ttyUSB*</span>. Connect your ZUMspot-USB and pass it
-                through in <span className="font-mono text-slate-300">docker-compose.yml</span> via{' '}
-                <span className="font-mono text-slate-300">devices: [&quot;/dev/ttyACM0:/dev/ttyACM0&quot;]</span>.
+                <span className="font-mono text-slate-300">/dev/ttyUSB*</span>. Connect your ZUMspot-USB (or enable the
+                Raspberry Pi GPIO UART at <span className="font-mono text-slate-300">/dev/ttyAMA0</span>) and ensure the{' '}
+                <span className="font-mono text-slate-300">mmdvm</span> user belongs to the{' '}
+                <span className="font-mono text-slate-300">dialout</span> group.
               </div>
             ) : (
               <div className="divide-y divide-[#1F2A3C]">

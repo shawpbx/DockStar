@@ -163,7 +163,7 @@ export default function App() {
         setActiveTransmission(data.status.activeTransmission || null);
       }
       const pastTense = action === 'start' ? 'started' : action === 'stop' ? 'stopped' : 'restarted';
-      pushToast('success', `MMDVMHost ${pastTense} via supervisorctl.`);
+      pushToast('success', `MMDVMHost ${pastTense} via systemd.`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : `Failed to ${action} MMDVMHost`);
     } finally {
@@ -227,7 +227,7 @@ export default function App() {
         setCrossmode(data.crossmode);
       }
       const pastTense = action === 'start' ? 'started' : action === 'stop' ? 'stopped' : 'restarted';
-      pushToast('success', `${bridge.toUpperCase()} ${pastTense} via supervisorctl.`);
+      pushToast('success', `${bridge.toUpperCase()} ${pastTense} via systemd.`);
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : `Failed to ${action} ${bridge}`);
     }
@@ -309,7 +309,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'docker' && <ArchitectureView />}
+          {activeTab === 'install' && <ArchitectureView />}
         </main>
       </div>
     </div>

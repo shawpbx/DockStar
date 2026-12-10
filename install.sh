@@ -1,0 +1,374 @@
+#!/usr/bin/env bash
+# DockStar Native Linux Installer
+# Supports clean installations of:
+#   - Raspberry Pi OS 12 (Bookworm) & 13 (Trixie) on Raspberry Pi 4 / 5
+#   - Debian 12 (Bookworm) & Debian 13 (Trixie) on amd64 / arm64 / armhf
+#
+# Installs & configures:
+#   - MMDVMHost, YSFGateway, P25Gateway, NXDNGateway (compiled from g4klx sources)
+#   - Local loopback-only Mosquitto MQTT broker (127.0.0.1:1883)
+#   - DockStar FastAPI backend + Vite web dashboard in /opt/dockstar
+#   - Least-privilege system users (mmdvm, dockstar) + systemd services
+
+set -euo pipefail
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "Error: Please run this installer as root (e.g., sudo bash install.sh)." >&2
+  exit 1
+fi
+
+if [[ ! -f /etc/os-release ]]; then
+  echo "Error: /etc/os-release not found. Debian 12/13 or Raspberry Pi OS is required." >&2
+  exit 1
+fi
+
+# shellcheck source=/dev/null
+source /etc/os-release
+OS_ID="${ID:-unknown}"
+OS_LIKE="${ID_LIKE:-}"
+OS_VERSION_ID="${VERSION_ID:-unknown}"
+
+if [[ "${OS_ID}" != "debian" && "${OS_ID}" != "raspbian" && "${OS_LIKE}" != *"debian"* ]]; then
+  echo "Error: Unsupported OS '${OS_ID}'. Expected Debian 12/13 or Raspberry Pi OS." >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="/opt/dockstar"
+CONFIG_DIR="/etc/mmdvmhost"
+LOG_DIR="/var/log/mmdvm"
+BUILD_DIR="$(mktemp -d /tmp/dockstar-build.XXXXXX)"
+
+cleanup() {
+  rm -rf "${BUILD_DIR}"
+}
+trap cleanup EXIT
+
+log() {
+  printf '\n[DockStar] %s\n' "$1"
+}
+
+log "Detected ${PRETTY_NAME:-${OS_ID} ${OS_VERSION_ID}} ($(dpkg --print-architecture))"
+
+# ---------------------------------------------------------------------------
+# 1. System Build & Runtime Dependencies
+# ---------------------------------------------------------------------------
+log "Installing build tools, Mosquitto MQTT broker, Python venv, and serial libraries..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y --no-install-recommends \
+  build-essential \
+  ca-certificates \
+  curl \
+  git \
+  gnupg \
+  libmosquitto-dev \
+  libmosquitto1 \
+  libsamplerate0 \
+  libsamplerate0-dev \
+  mosquitto \
+  nlohmann-json3-dev \
+  pkg-config \
+  python3 \
+  python3-pip \
+  python3-venv \
+  rsync \
+  sudo \
+  usbutils
+
+# ---------------------------------------------------------------------------
+# 2. Ensure Node.js >= 20 (required to compile the Vite frontend on Debian 12/13)
+# ---------------------------------------------------------------------------
+ensure_nodejs() {
+  local need_node=1
+  if command -v node >/dev/null 2>&1; then
+    local major
+    major="$(node -v | sed -E 's/^v([0-9]+).*/\1/')"
+    if [[ -n "${major}" && "${major}" -ge 20 ]]; then
+      log "Found Node.js $(node -v) — skipping Node.js installation."
+      need_node=0
+    fi
+  fi
+
+  if [[ "${need_node}" -eq 1 ]]; then
+    local arch
+    arch="$(dpkg --print-architecture)"
+    if [[ "${arch}" == "amd64" || "${arch}" == "arm64" ]]; then
+      log "Installing Node.js 22 LTS from NodeSource (${arch})..."
+      install -d -m 0755 /etc/apt/keyrings
+      curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+        | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
+      echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
+        > /etc/apt/sources.list.d/nodesource.list
+      apt-get update
+      apt-get install -y --no-install-recommends nodejs
+    elif [[ "${arch}" == "armhf" ]]; then
+      log "Installing Node.js 22 LTS binary archive for armhf..."
+      local node_ver="v22.14.0"
+      local tarball="node-${node_ver}-linux-armv7l.tar.xz"
+      curl -fsSL "https://nodejs.org/dist/${node_ver}/${tarball}" -o "${BUILD_DIR}/${tarball}"
+      tar -xJf "${BUILD_DIR}/${tarball}" -C /usr/local --strip-components=1
+    else
+      echo "Error: Unsupported architecture '${arch}' for automatic Node.js 22 installation." >&2
+      exit 1
+    fi
+    log "Installed Node.js $(node -v) and npm $(npm -v)."
+  fi
+}
+
+ensure_nodejs
+
+# ---------------------------------------------------------------------------
+# 3. Least-Privilege System Users & Serial/GPIO Permissions
+# ---------------------------------------------------------------------------
+log "Configuring system users (mmdvm & dockstar)..."
+if ! getent group mmdvm >/dev/null; then
+  groupadd --system mmdvm
+fi
+
+if ! id -u mmdvm >/dev/null 2>&1; then
+  useradd --system --gid mmdvm --no-create-home --shell /usr/sbin/nologin mmdvm
+fi
+usermod -aG dialout mmdvm
+if getent group gpio >/dev/null; then
+  usermod -aG gpio mmdvm
+fi
+
+if ! id -u dockstar >/dev/null 2>&1; then
+  useradd --system --gid mmdvm --no-create-home --shell /usr/sbin/nologin dockstar
+fi
+usermod -aG mmdvm,dialout dockstar
+
+# ---------------------------------------------------------------------------
+# 4. Configure Local Loopback Mosquitto MQTT Broker (127.0.0.1:1883)
+# ---------------------------------------------------------------------------
+log "Configuring loopback-only Mosquitto MQTT broker..."
+install -d -m 0755 /etc/mosquitto/conf.d
+install -m 0644 "${SCRIPT_DIR}/systemd/dockstar-mosquitto.conf" /etc/mosquitto/conf.d/dockstar.conf
+systemctl enable mosquitto
+systemctl restart mosquitto
+
+# ---------------------------------------------------------------------------
+# 5. Compile Native g4klx MMDVMHost & Digital Voice Gateways
+# ---------------------------------------------------------------------------
+install_compiled_binary() {
+  local src_dir="$1"
+  local target_name="$2"
+  shift 2
+  for candidate in "$@"; do
+    if [[ -x "${src_dir}/${candidate}" ]]; then
+      install -m 0755 "${src_dir}/${candidate}" "/usr/local/bin/${target_name}"
+      return 0
+    fi
+  done
+  echo "Error: Built binary for ${target_name} not found in ${src_dir}." >&2
+  exit 1
+}
+
+build_make_target() {
+  local dir="$1"
+  pushd "${dir}" >/dev/null
+  # Pre-generate GitVersion.h before parallel build to avoid race conditions
+  if [[ -f Makefile ]] && grep -q '^GitVersion\.h:' Makefile; then
+    make GitVersion.h
+  fi
+  make -j"$(nproc)"
+  popd >/dev/null
+}
+
+log "Building MMDVMHost..."
+git clone --depth 1 https://github.com/g4klx/MMDVMHost.git "${BUILD_DIR}/MMDVMHost"
+build_make_target "${BUILD_DIR}/MMDVMHost"
+install_compiled_binary "${BUILD_DIR}/MMDVMHost" "MMDVMHost" "MMDVMHost" "MMDVM-Host"
+
+log "Building YSFGateway..."
+git clone --depth 1 https://github.com/g4klx/YSFClients.git "${BUILD_DIR}/YSFClients"
+build_make_target "${BUILD_DIR}/YSFClients/YSFGateway"
+install_compiled_binary "${BUILD_DIR}/YSFClients/YSFGateway" "YSFGateway" "YSFGateway" "YSF-Gateway"
+
+log "Building P25Gateway..."
+git clone --depth 1 https://github.com/g4klx/P25Clients.git "${BUILD_DIR}/P25Clients"
+build_make_target "${BUILD_DIR}/P25Clients/P25Gateway"
+install_compiled_binary "${BUILD_DIR}/P25Clients/P25Gateway" "P25Gateway" "P25Gateway" "P25-Gateway"
+
+log "Building NXDNGateway..."
+git clone --depth 1 https://github.com/g4klx/NXDNClients.git "${BUILD_DIR}/NXDNClients"
+build_make_target "${BUILD_DIR}/NXDNClients/NXDNGateway"
+install_compiled_binary "${BUILD_DIR}/NXDNClients/NXDNGateway" "NXDNGateway" "NXDNGateway" "NXDN-Gateway"
+
+# ---------------------------------------------------------------------------
+# 6. Seed Clean Default Configuration & Lookup Files
+# ---------------------------------------------------------------------------
+log "Installing clean default configs into ${CONFIG_DIR} and log dir ${LOG_DIR}..."
+install -d -m 0770 -o mmdvm -g mmdvm "${CONFIG_DIR}"
+install -d -m 0775 -o mmdvm -g mmdvm "${LOG_DIR}"
+install -d -m 0755 /usr/local/share/p25gateway/Audio /usr/local/share/nxdngateway/Audio
+
+for cfg in MMDVM.ini YSFGateway.ini P25Gateway.ini NXDNGateway.ini CrossMode.ini; do
+  if [[ ! -f "${CONFIG_DIR}/${cfg}" ]]; then
+    install -m 0660 -o mmdvm -g mmdvm "${SCRIPT_DIR}/config/${cfg}" "${CONFIG_DIR}/${cfg}"
+  fi
+done
+
+# Copy upstream host lists and audio assets when present (never overwriting user edits)
+if [[ -f "${BUILD_DIR}/YSFClients/YSFGateway/YSFHosts.txt" && ! -f "${CONFIG_DIR}/YSFHosts.txt" ]]; then
+  install -m 0664 -o mmdvm -g mmdvm "${BUILD_DIR}/YSFClients/YSFGateway/YSFHosts.txt" "${CONFIG_DIR}/YSFHosts.txt"
+fi
+if [[ -f "${BUILD_DIR}/YSFClients/YSFGateway/FCSRooms.txt" && ! -f "${CONFIG_DIR}/FCSRooms.txt" ]]; then
+  install -m 0664 -o mmdvm -g mmdvm "${BUILD_DIR}/YSFClients/YSFGateway/FCSRooms.txt" "${CONFIG_DIR}/FCSRooms.txt"
+fi
+if [[ -f "${BUILD_DIR}/P25Clients/P25Gateway/P25Hosts.txt" && ! -f "${CONFIG_DIR}/P25Hosts.txt" ]]; then
+  install -m 0664 -o mmdvm -g mmdvm "${BUILD_DIR}/P25Clients/P25Gateway/P25Hosts.txt" "${CONFIG_DIR}/P25Hosts.txt"
+fi
+if [[ -d "${BUILD_DIR}/P25Clients/P25Gateway/Audio" ]]; then
+  cp -rn "${BUILD_DIR}/P25Clients/P25Gateway/Audio/." /usr/local/share/p25gateway/Audio/
+fi
+if [[ -f "${BUILD_DIR}/NXDNClients/NXDNGateway/NXDNHosts.txt" && ! -f "${CONFIG_DIR}/NXDNHosts.txt" ]]; then
+  install -m 0664 -o mmdvm -g mmdvm "${BUILD_DIR}/NXDNClients/NXDNGateway/NXDNHosts.txt" "${CONFIG_DIR}/NXDNHosts.txt"
+fi
+if [[ -d "${BUILD_DIR}/NXDNClients/NXDNGateway/Audio" ]]; then
+  cp -rn "${BUILD_DIR}/NXDNClients/NXDNGateway/Audio/." /usr/local/share/nxdngateway/Audio/
+fi
+
+for lookup in DMRIds.dat NXDN.csv YSFHosts.txt FCSRooms.txt P25Hosts.txt P25HostsLocal.txt NXDNHosts.txt NXDNHostsLocal.txt; do
+  if [[ ! -f "${CONFIG_DIR}/${lookup}" ]]; then
+    touch "${CONFIG_DIR}/${lookup}"
+    chown mmdvm:mmdvm "${CONFIG_DIR}/${lookup}"
+    chmod 0664 "${CONFIG_DIR}/${lookup}"
+  fi
+done
+
+# ---------------------------------------------------------------------------
+# 7. Install DockStar Application, Python venv, and Built Frontend
+# ---------------------------------------------------------------------------
+log "Installing DockStar dashboard to ${INSTALL_DIR}..."
+install -d -m 0755 "${INSTALL_DIR}"
+if [[ "${SCRIPT_DIR}" != "${INSTALL_DIR}" ]]; then
+  rsync -a --delete \
+    --exclude '.git' \
+    --exclude 'node_modules' \
+    --exclude 'dist' \
+    --exclude 'venv' \
+    --exclude 'logs' \
+    "${SCRIPT_DIR}/" "${INSTALL_DIR}/"
+fi
+
+log "Creating Python virtual environment in ${INSTALL_DIR}/venv..."
+python3 -m venv "${INSTALL_DIR}/venv"
+"${INSTALL_DIR}/venv/bin/pip" install --upgrade pip
+"${INSTALL_DIR}/venv/bin/pip" install --no-cache-dir -r "${INSTALL_DIR}/backend/requirements.txt"
+
+log "Building DockStar web interface..."
+pushd "${INSTALL_DIR}" >/dev/null
+npm install --no-audit --no-fund --legacy-peer-deps
+npm run build
+popd >/dev/null
+
+chown -R dockstar:mmdvm "${INSTALL_DIR}"
+
+# ---------------------------------------------------------------------------
+# 8. Install systemd Units & Scoped sudoers Policy
+# ---------------------------------------------------------------------------
+log "Installing systemd units and scoped sudoers policy..."
+for unit in dockstar-web.service mmdvmhost.service ysfgateway.service p25gateway.service nxdngateway.service; do
+  install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
+done
+
+SUDOERS_TMP="${BUILD_DIR}/dockstar.sudoers"
+cat > "${SUDOERS_TMP}" <<'EOF'
+# Allow dockstar web service to start/stop/restart ONLY DockStar radio services
+Defaults:dockstar !requiretty
+Cmnd_Alias DOCKSTAR_SYSTEMCTL = \
+  /usr/bin/systemctl start mmdvmhost.service, \
+  /usr/bin/systemctl stop mmdvmhost.service, \
+  /usr/bin/systemctl restart mmdvmhost.service, \
+  /usr/bin/systemctl start ysfgateway.service, \
+  /usr/bin/systemctl stop ysfgateway.service, \
+  /usr/bin/systemctl restart ysfgateway.service, \
+  /usr/bin/systemctl start p25gateway.service, \
+  /usr/bin/systemctl stop p25gateway.service, \
+  /usr/bin/systemctl restart p25gateway.service, \
+  /usr/bin/systemctl start nxdngateway.service, \
+  /usr/bin/systemctl stop nxdngateway.service, \
+  /usr/bin/systemctl restart nxdngateway.service, \
+  /usr/bin/systemctl start ysf2dmr.service, \
+  /usr/bin/systemctl stop ysf2dmr.service, \
+  /usr/bin/systemctl restart ysf2dmr.service, \
+  /usr/bin/systemctl start dmr2ysf.service, \
+  /usr/bin/systemctl stop dmr2ysf.service, \
+  /usr/bin/systemctl restart dmr2ysf.service, \
+  /usr/bin/systemctl start ysf2p25.service, \
+  /usr/bin/systemctl stop ysf2p25.service, \
+  /usr/bin/systemctl restart ysf2p25.service, \
+  /usr/bin/systemctl start ysf2nxdn.service, \
+  /usr/bin/systemctl stop ysf2nxdn.service, \
+  /usr/bin/systemctl restart ysf2nxdn.service, \
+  /usr/bin/systemctl start dmr2nxdn.service, \
+  /usr/bin/systemctl stop dmr2nxdn.service, \
+  /usr/bin/systemctl restart dmr2nxdn.service, \
+  /bin/systemctl start mmdvmhost.service, \
+  /bin/systemctl stop mmdvmhost.service, \
+  /bin/systemctl restart mmdvmhost.service, \
+  /bin/systemctl start ysfgateway.service, \
+  /bin/systemctl stop ysfgateway.service, \
+  /bin/systemctl restart ysfgateway.service, \
+  /bin/systemctl start p25gateway.service, \
+  /bin/systemctl stop p25gateway.service, \
+  /bin/systemctl restart p25gateway.service, \
+  /bin/systemctl start nxdngateway.service, \
+  /bin/systemctl stop nxdngateway.service, \
+  /bin/systemctl restart nxdngateway.service, \
+  /bin/systemctl start ysf2dmr.service, \
+  /bin/systemctl stop ysf2dmr.service, \
+  /bin/systemctl restart ysf2dmr.service, \
+  /bin/systemctl start dmr2ysf.service, \
+  /bin/systemctl stop dmr2ysf.service, \
+  /bin/systemctl restart dmr2ysf.service, \
+  /bin/systemctl start ysf2p25.service, \
+  /bin/systemctl stop ysf2p25.service, \
+  /bin/systemctl restart ysf2p25.service, \
+  /bin/systemctl start ysf2nxdn.service, \
+  /bin/systemctl stop ysf2nxdn.service, \
+  /bin/systemctl restart ysf2nxdn.service, \
+  /bin/systemctl start dmr2nxdn.service, \
+  /bin/systemctl stop dmr2nxdn.service, \
+  /bin/systemctl restart dmr2nxdn.service
+
+dockstar ALL=(root) NOPASSWD: DOCKSTAR_SYSTEMCTL
+EOF
+
+visudo -cf "${SUDOERS_TMP}"
+install -m 0440 -o root -g root "${SUDOERS_TMP}" /etc/sudoers.d/dockstar
+
+# ---------------------------------------------------------------------------
+# 9. Enable & Start Services
+# ---------------------------------------------------------------------------
+log "Enabling and starting systemd services..."
+systemctl daemon-reload
+systemctl enable --now dockstar-web.service
+systemctl enable --now ysfgateway.service p25gateway.service nxdngateway.service
+systemctl enable --now mmdvmhost.service || true
+
+HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+HOST_IP="${HOST_IP:-127.0.0.1}"
+
+cat <<EOF
+
+========================================================================
+ DockStar installation complete!
+========================================================================
+ Dashboard URL : http://${HOST_IP}:8000
+ Config Dir    : ${CONFIG_DIR}
+ Log Dir       : ${LOG_DIR}
+
+ Next steps:
+   1. Open http://${HOST_IP}:8000 -> Configuration
+   2. Set your Callsign, DMR ID, TX/RX Frequency, and USB/GPIO Modem Port
+   3. Enable your desired digital modes and click "Save & Restart MMDVMHost"
+
+ Useful commands:
+   systemctl status dockstar-web mmdvmhost ysfgateway p25gateway nxdngateway
+   journalctl -u mmdvmhost -f
+   tail -f ${LOG_DIR}/mmdvmhost-stdout.log
+========================================================================
+EOF

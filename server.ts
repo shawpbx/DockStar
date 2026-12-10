@@ -17,30 +17,68 @@ const MOCK_MODE = (process.env.MOCK_MODE ?? 'true').toLowerCase() !== 'false';
 const MMDVM_INI_PATH = path.resolve(ROOT_DIR, process.env.MMDVM_INI_PATH || './config/MMDVM.ini');
 const CROSSMODE_INI_PATH = path.resolve(ROOT_DIR, process.env.CROSSMODE_INI_PATH || './config/CrossMode.ini');
 const MMDVM_LOG_DIR = path.resolve(ROOT_DIR, process.env.MMDVM_LOG_DIR || './logs');
-const SUPERVISOR_PROGRAM = process.env.SUPERVISOR_PROGRAM || 'mmdvmhost';
+const MMDVM_STDOUT_LOG = process.env.MMDVM_STDOUT_LOG || '/var/log/mmdvm/mmdvmhost-stdout.log';
+const rawService = (process.env.MMDVM_SERVICE || 'mmdvmhost.service').trim();
+const MMDVM_SERVICE = rawService.endsWith('.service') ? rawService : `${rawService}.service`;
 
 const CALLSIGN_RE = /^[A-Z0-9/-]{3,12}$/;
 const UART_PORT_RE = /^\/dev\/[a-zA-Z0-9._:/+-]{1,180}$/;
 const SERIAL_DEV_NAME_RE = /^(ttyACM|ttyUSB|ttyAMA)\d+$/;
 const HOST_RE = /^[a-zA-Z0-9.-]{1,128}$/;
 const ALLOWED_BAUD_RATES = new Set([9600, 19200, 38400, 57600, 115200, 230400, 460800]);
-const PROGRAM_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 const ALLOWED_ACTIONS = new Set(['start', 'stop', 'restart']);
 const ALLOWED_BRIDGES = ['ysf2dmr', 'dmr2ysf', 'ysf2p25', 'ysf2nxdn', 'dmr2nxdn'] as const;
 type CrossModeBridgeId = (typeof ALLOWED_BRIDGES)[number];
 const ALLOWED_BRIDGE_SET = new Set<string>(ALLOWED_BRIDGES);
+const ALLOWED_SYSTEMD_UNITS = new Set<string>([
+  'mmdvmhost.service',
+  'ysfgateway.service',
+  'p25gateway.service',
+  'nxdngateway.service',
+  'ysf2dmr.service',
+  'dmr2ysf.service',
+  'ysf2p25.service',
+  'ysf2nxdn.service',
+  'dmr2nxdn.service',
+]);
 
-if (!PROGRAM_RE.test(SUPERVISOR_PROGRAM)) {
-  throw new Error('Invalid SUPERVISOR_PROGRAM environment value');
+if (!ALLOWED_SYSTEMD_UNITS.has(MMDVM_SERVICE)) {
+  throw new Error(`Unsupported MMDVM_SERVICE environment value: ${MMDVM_SERVICE}`);
 }
 
-// Strict allowlist for inspectable architecture/Docker files in the UI
+// Strict allowlist for inspectable installer, systemd, config & backend files in the UI
 const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPath: string }> = {
-  'docker/Dockerfile': { label: 'docker/Dockerfile', language: 'dockerfile', relPath: 'docker/Dockerfile' },
-  'docker/docker-compose.yml': { label: 'docker/docker-compose.yml', language: 'yaml', relPath: 'docker/docker-compose.yml' },
-  'docker/supervisord.conf': { label: 'docker/supervisord.conf', language: 'ini', relPath: 'docker/supervisord.conf' },
-  'docker/entrypoint.sh': { label: 'docker/entrypoint.sh', language: 'bash', relPath: 'docker/entrypoint.sh' },
-  'docker/mosquitto.conf': { label: 'docker/mosquitto.conf', language: 'text', relPath: 'docker/mosquitto.conf' },
+  'install.sh': { label: 'install.sh', language: 'bash', relPath: 'install.sh' },
+  'systemd/dockstar-web.service': {
+    label: 'systemd/dockstar-web.service',
+    language: 'ini',
+    relPath: 'systemd/dockstar-web.service',
+  },
+  'systemd/mmdvmhost.service': {
+    label: 'systemd/mmdvmhost.service',
+    language: 'ini',
+    relPath: 'systemd/mmdvmhost.service',
+  },
+  'systemd/ysfgateway.service': {
+    label: 'systemd/ysfgateway.service',
+    language: 'ini',
+    relPath: 'systemd/ysfgateway.service',
+  },
+  'systemd/p25gateway.service': {
+    label: 'systemd/p25gateway.service',
+    language: 'ini',
+    relPath: 'systemd/p25gateway.service',
+  },
+  'systemd/nxdngateway.service': {
+    label: 'systemd/nxdngateway.service',
+    language: 'ini',
+    relPath: 'systemd/nxdngateway.service',
+  },
+  'systemd/dockstar-mosquitto.conf': {
+    label: 'systemd/dockstar-mosquitto.conf',
+    language: 'text',
+    relPath: 'systemd/dockstar-mosquitto.conf',
+  },
   'config/MMDVM.ini': { label: 'config/MMDVM.ini', language: 'ini', relPath: 'config/MMDVM.ini' },
   'config/YSFGateway.ini': { label: 'config/YSFGateway.ini', language: 'ini', relPath: 'config/YSFGateway.ini' },
   'config/P25Gateway.ini': { label: 'config/P25Gateway.ini', language: 'ini', relPath: 'config/P25Gateway.ini' },
@@ -48,11 +86,6 @@ const INSPECTABLE_FILES: Record<string, { label: string; language: string; relPa
   'config/CrossMode.ini': { label: 'config/CrossMode.ini', language: 'ini', relPath: 'config/CrossMode.ini' },
   'backend/main.py': { label: 'backend/main.py', language: 'python', relPath: 'backend/main.py' },
   'backend/mmdvm_parser.py': { label: 'backend/mmdvm_parser.py', language: 'python', relPath: 'backend/mmdvm_parser.py' },
-  '.github/workflows/docker-publish.yml': {
-    label: '.github/workflows/docker-publish.yml',
-    language: 'yaml',
-    relPath: '.github/workflows/docker-publish.yml',
-  },
 };
 
 export interface HeardEntry {
@@ -526,16 +559,58 @@ const mockBridgeRunning: Record<CrossModeBridgeId, boolean> = {
   dmr2nxdn: false,
 };
 
+async function querySystemdUnit(unit: string): Promise<{ running: boolean; state: string; rawStatus: string }> {
+  if (!ALLOWED_SYSTEMD_UNITS.has(unit)) {
+    throw new Error(`Unsupported systemd unit: ${unit}`);
+  }
+  const { stdout, stderr } = await execFileAsync(
+    'systemctl',
+    ['show', unit, '--property=ActiveState,SubState', '--no-pager'],
+    { timeout: 5000 },
+  );
+  const raw = (stdout || stderr).trim();
+  const props: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const idx = line.indexOf('=');
+    if (idx > 0) props[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+  }
+  const activeState = (props.ActiveState || '').toLowerCase();
+  const subState = (props.SubState || '').toLowerCase();
+  const running = activeState === 'active';
+  const state = running
+    ? 'RUNNING'
+    : activeState === 'inactive' || activeState === 'deactivating' || activeState === 'failed'
+      ? 'STOPPED'
+      : 'UNKNOWN';
+  return {
+    running,
+    state,
+    rawStatus: activeState ? `${activeState} (${subState})` : raw,
+  };
+}
+
+async function runSystemctlControl(action: 'start' | 'stop' | 'restart', unit: string): Promise<string> {
+  if (!ALLOWED_ACTIONS.has(action)) {
+    throw new Error('Unsupported systemd action');
+  }
+  if (!ALLOWED_SYSTEMD_UNITS.has(unit)) {
+    throw new Error(`Unsupported systemd unit: ${unit}`);
+  }
+  const isRoot = typeof process.geteuid === 'function' && process.geteuid() === 0;
+  const cmd = isRoot ? 'systemctl' : 'sudo';
+  const args = isRoot ? [action, unit] : ['-n', '/usr/bin/systemctl', action, unit];
+  const { stdout, stderr } = await execFileAsync(cmd, args, { timeout: 15_000 });
+  return (stdout || stderr).trim();
+}
+
 async function getBridgeStatus(bridge: CrossModeBridgeId) {
   if (MOCK_MODE) {
     const running = mockBridgeRunning[bridge];
     return { program: bridge, running, state: running ? 'RUNNING' : 'STOPPED' };
   }
   try {
-    const { stdout, stderr } = await execFileAsync('supervisorctl', ['status', bridge], { timeout: 5000 });
-    const out = (stdout || stderr).toUpperCase();
-    const running = out.includes('RUNNING');
-    return { program: bridge, running, state: running ? 'RUNNING' : out.includes('STOPPED') ? 'STOPPED' : 'UNKNOWN' };
+    const result = await querySystemdUnit(`${bridge}.service`);
+    return { program: bridge, running: result.running, state: result.state };
   } catch {
     return { program: bridge, running: false, state: 'UNAVAILABLE' };
   }
@@ -545,11 +620,11 @@ async function controlBridgeService(bridge: CrossModeBridgeId, action: 'start' |
   if (MOCK_MODE) {
     mockBridgeRunning[bridge] = action !== 'stop';
     appendLogLineAndBroadcast(
-      `I: ${formatMmdvmTimestamp()} supervisorctl ${action} ${bridge}: ${action === 'stop' ? 'stopped' : 'running'} (MOCK_MODE)`,
+      `I: ${formatMmdvmTimestamp()} systemctl ${action} ${bridge}.service: ${action === 'stop' ? 'stopped' : 'running'} (MOCK_MODE)`,
     );
     return getBridgeStatus(bridge);
   }
-  await execFileAsync('supervisorctl', [action, bridge], { timeout: 15_000 });
+  await runSystemctlControl(action, `${bridge}.service`);
   return getBridgeStatus(bridge);
 }
 
@@ -747,7 +822,14 @@ function validateAndWriteCrossMode(body: Record<string, unknown>) {
 function getTodayLogPath(): string {
   fs.mkdirSync(MMDVM_LOG_DIR, { recursive: true });
   const dateStr = new Date().toISOString().slice(0, 10);
-  return path.join(MMDVM_LOG_DIR, `MMDVM-${dateStr}.log`);
+  const dailyPath = path.join(MMDVM_LOG_DIR, `MMDVM-${dateStr}.log`);
+  if (fs.existsSync(dailyPath) && fs.statSync(dailyPath).size > 0) {
+    return dailyPath;
+  }
+  if (fs.existsSync(MMDVM_STDOUT_LOG) && fs.statSync(MMDVM_STDOUT_LOG).size > 0) {
+    return MMDVM_STDOUT_LOG;
+  }
+  return dailyPath;
 }
 
 function formatMmdvmTimestamp(date = new Date()): string {
@@ -822,7 +904,7 @@ function readRecentEntries(limit = 100) {
 async function getServiceStatus() {
   if (MOCK_MODE) {
     return {
-      program: SUPERVISOR_PROGRAM,
+      program: MMDVM_SERVICE,
       state: mockRunning ? 'RUNNING' : 'STOPPED',
       running: mockRunning,
       uptimeSeconds: mockRunning ? Math.floor((Date.now() - mockStartedAt) / 1000) : 0,
@@ -833,14 +915,12 @@ async function getServiceStatus() {
     };
   }
   try {
-    const { stdout, stderr } = await execFileAsync('supervisorctl', ['status', SUPERVISOR_PROGRAM], { timeout: 5000 });
-    const output = (stdout || stderr).trim();
-    const running = output.toUpperCase().includes('RUNNING');
+    const result = await querySystemdUnit(MMDVM_SERVICE);
     return {
-      program: SUPERVISOR_PROGRAM,
-      state: running ? 'RUNNING' : output.toUpperCase().includes('STOPPED') ? 'STOPPED' : 'UNKNOWN',
-      running,
-      rawStatus: output,
+      program: MMDVM_SERVICE,
+      state: result.state,
+      running: result.running,
+      rawStatus: result.rawStatus,
       mockMode: false,
       logFile: getTodayLogPath(),
       iniPath: MMDVM_INI_PATH,
@@ -848,10 +928,10 @@ async function getServiceStatus() {
     };
   } catch {
     return {
-      program: SUPERVISOR_PROGRAM,
+      program: MMDVM_SERVICE,
       state: 'UNAVAILABLE',
       running: false,
-      rawStatus: 'supervisorctl not found (set MOCK_MODE=true for local simulation)',
+      rawStatus: 'systemctl not found (set MOCK_MODE=true for local simulation)',
       mockMode: false,
       logFile: getTodayLogPath(),
       iniPath: MMDVM_INI_PATH,
@@ -1070,7 +1150,7 @@ async function startServer() {
     });
   });
 
-  // 6. Process Control via supervisorctl (start / stop / restart)
+  // 6. Process Control via systemd / systemctl (start / stop / restart)
   app.post('/api/service/:action', async (req: Request, res: Response) => {
     const action = String(req.params.action || '').toLowerCase();
     if (!ALLOWED_ACTIONS.has(action)) {
@@ -1082,16 +1162,16 @@ async function startServer() {
       if (action === 'start') {
         mockRunning = true;
         mockStartedAt = Date.now();
-        appendLogLineAndBroadcast(`I: ${formatMmdvmTimestamp()} supervisorctl start ${SUPERVISOR_PROGRAM}: started (MOCK_MODE)`);
+        appendLogLineAndBroadcast(`I: ${formatMmdvmTimestamp()} systemctl start ${MMDVM_SERVICE}: started (MOCK_MODE)`);
       } else if (action === 'stop') {
         mockRunning = false;
         activeTransmission = null;
-        appendLogLineAndBroadcast(`I: ${formatMmdvmTimestamp()} supervisorctl stop ${SUPERVISOR_PROGRAM}: stopped (MOCK_MODE)`);
+        appendLogLineAndBroadcast(`I: ${formatMmdvmTimestamp()} systemctl stop ${MMDVM_SERVICE}: stopped (MOCK_MODE)`);
       } else {
         mockRunning = true;
         mockStartedAt = Date.now();
         activeTransmission = null;
-        appendLogLineAndBroadcast(`I: ${formatMmdvmTimestamp()} supervisorctl restart ${SUPERVISOR_PROGRAM}: restarted (MOCK_MODE)`);
+        appendLogLineAndBroadcast(`I: ${formatMmdvmTimestamp()} systemctl restart ${MMDVM_SERVICE}: restarted (MOCK_MODE)`);
       }
       const status = await getServiceStatus();
       broadcastSse({ type: 'heartbeat', status });
@@ -1100,12 +1180,12 @@ async function startServer() {
     }
 
     try {
-      const { stdout, stderr } = await execFileAsync('supervisorctl', [action, SUPERVISOR_PROGRAM], { timeout: 15_000 });
+      const output = await runSystemctlControl(action as 'start' | 'stop' | 'restart', MMDVM_SERVICE);
       const status = await getServiceStatus();
       broadcastSse({ type: 'heartbeat', status });
-      res.json({ ok: true, action, output: (stdout || stderr).trim(), status });
+      res.json({ ok: true, action, output, status });
     } catch (err) {
-      res.status(503).json({ detail: err instanceof Error ? err.message : 'supervisorctl command failed' });
+      res.status(503).json({ detail: err instanceof Error ? err.message : 'systemctl command failed' });
     }
   });
 
@@ -1158,11 +1238,11 @@ async function startServer() {
         crossmode: await readCrossModeFromDisk(),
       });
     } catch (err) {
-      res.status(503).json({ detail: err instanceof Error ? err.message : 'Bridge supervisorctl action failed' });
+      res.status(503).json({ detail: err instanceof Error ? err.message : 'Bridge systemctl action failed' });
     }
   });
 
-  // 8. Safe allowlisted inspection of DockStar backend & Docker source files
+  // 8. Safe allowlisted inspection of DockStar installer, systemd, config & backend source files
   app.get('/api/project-files', (_req: Request, res: Response) => {
     const files: Array<{ key: string; label: string; language: string; content: string }> = [];
     for (const [key, meta] of Object.entries(INSPECTABLE_FILES)) {
@@ -1174,7 +1254,7 @@ async function startServer() {
           key,
           label: meta.label,
           language: meta.language,
-          content: key === 'config/MMDVM.ini' || key === 'config/CrossMode.ini' ? maskIniSecrets(raw) : raw,
+          content: key.endsWith('.ini') ? maskIniSecrets(raw) : raw,
         });
       }
     }

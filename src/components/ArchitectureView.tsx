@@ -3,8 +3,16 @@ import { Check, Copy } from 'lucide-react';
 import type { ProjectFileItem } from '../types';
 
 const DIRECTORY_TREE = `dockstar/
+├── install.sh                 # Automated native installer for Raspberry Pi 4/5 & Debian 12/13
+├── systemd/
+│   ├── dockstar-web.service   # FastAPI web dashboard (/opt/dockstar/venv, port 8000)
+│   ├── mmdvmhost.service      # MMDVMHost daemon (user mmdvm, dialout group, stdout log)
+│   ├── ysfgateway.service     # YSFGateway (System Fusion reflector gateway)
+│   ├── p25gateway.service     # P25Gateway (APCO Project 25 gateway)
+│   ├── nxdngateway.service    # NXDNGateway (NXDN digital voice gateway)
+│   └── dockstar-mosquitto.conf # Loopback-only 127.0.0.1:1883 MQTT broker for g4klx daemons
 ├── backend/
-│   ├── main.py                # FastAPI SSE log stream, INI APIs, USB scanner & supervisorctl
+│   ├── main.py                # FastAPI SSE log stream, INI APIs, USB scanner & systemctl
 │   ├── mmdvm_parser.py        # Standard MMDVM-YYYY-MM-DD.log voice header/end parser
 │   └── requirements.txt       # fastapi, uvicorn[standard], pydantic
 ├── config/
@@ -13,17 +21,11 @@ const DIRECTORY_TREE = `dockstar/
 │   ├── P25Gateway.ini         # Clean default P25Gateway config (127.0.0.1:32010/42020)
 │   ├── NXDNGateway.ini        # Clean default NXDNGateway config (127.0.0.1:14020/14021)
 │   └── CrossMode.ini          # Clean default Cross-Mode bridges (all disabled)
-├── docker/
-│   ├── Dockerfile             # Compiles MMDVMHost, YSFGateway, P25Gateway & NXDNGateway
-│   ├── entrypoint.sh          # Seeds clean default configs into fresh volumes on startup
-│   ├── mosquitto.conf         # Loopback-only 127.0.0.1:1883 MQTT broker for g4klx daemons
-│   ├── supervisord.conf       # Manages mosquitto, dockstar-web, MMDVMHost & all gateways
-│   └── docker-compose.yml     # TrueNAS SCALE & Docker Compose stack with USB pass-through
 └── src/                       # Dark-mode web dashboard compiled to dist/ for FastAPI`;
 
 export function ArchitectureView() {
   const [files, setFiles] = useState<ProjectFileItem[]>([]);
-  const [selectedKey, setSelectedKey] = useState<string>('docker/Dockerfile');
+  const [selectedKey, setSelectedKey] = useState<string>('install.sh');
   const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState(false);
 
@@ -68,13 +70,15 @@ export function ArchitectureView() {
       <section className="border border-[#1F2A3C] bg-[#111722] rounded-lg overflow-hidden">
         <div className="px-5 py-3.5 border-b border-[#1F2A3C] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
           <div>
-            <h2 className="text-sm font-semibold text-slate-100">Container & Backend Project Structure</h2>
+            <h2 className="text-sm font-semibold text-slate-100">
+              Native Linux Installation (Raspberry Pi 4/5 · Debian 12/13)
+            </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Debian bookworm-slim · Python FastAPI · Supervisor (no systemd, no sudo, no Pi-OS shell scripts)
+              Compiles MMDVMHost, YSFGateway, P25Gateway &amp; NXDNGateway natively · managed by systemd
             </p>
           </div>
           <code className="font-mono text-xs text-cyan-300 bg-[#0B1018] px-2.5 py-1 rounded border border-[#1F2A3C] whitespace-nowrap">
-            docker compose -f docker/docker-compose.yml up --build
+            sudo bash install.sh
           </code>
         </div>
         <pre className="p-5 font-mono text-xs text-slate-300 overflow-x-auto leading-6 bg-[#0B1018]">

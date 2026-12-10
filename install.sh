@@ -110,6 +110,8 @@ apt-get install -y --no-install-recommends \
   curl \
   git \
   gnupg \
+  i2c-tools \
+  libi2c-dev \
   libmosquitto-dev \
   libmosquitto1 \
   libsamplerate0 \
@@ -181,11 +183,17 @@ usermod -aG dialout mmdvm
 if getent group gpio >/dev/null; then
   usermod -aG gpio mmdvm
 fi
+if getent group i2c >/dev/null; then
+  usermod -aG i2c mmdvm
+fi
 
 if ! id -u dockstar >/dev/null 2>&1; then
   useradd --system --gid mmdvm --no-create-home --shell /usr/sbin/nologin dockstar
 fi
 usermod -aG mmdvm,dialout dockstar
+if getent group i2c >/dev/null; then
+  usermod -aG i2c dockstar
+fi
 
 # ---------------------------------------------------------------------------
 # 3b. Configure Raspberry Pi 4/5 GPIO UART (/dev/ttyAMA0 & /dev/serial0)
@@ -249,6 +257,15 @@ configure_raspberry_pi_gpio_uart() {
       NEEDS_REBOOT=1
     fi
   fi
+
+  # Enable I2C (/dev/i2c-1) for 0.96" SSD1306 / 1.3" SH1106 OLED displays
+  if ! grep -Eq '^[[:space:]]*dtparam=i2c_arm=on([[:space:]]|$)' "${cfg}"; then
+    printf '\n# DockStar: enable Raspberry Pi I2C (/dev/i2c-1) for OLED displays\ndtparam=i2c_arm=on\n' >> "${cfg}"
+    NEEDS_REBOOT=1
+  fi
+  install -d -m 0755 /etc/modules-load.d
+  printf 'i2c-dev\n' > /etc/modules-load.d/dockstar-i2c.conf
+  modprobe i2c-dev 2>/dev/null || true
 }
 
 configure_raspberry_pi_gpio_uart
@@ -294,7 +311,40 @@ ensure_build_swap
 
 log "Building MMDVMHost (jobs: ${BUILD_JOBS})..."
 git clone --depth 1 https://github.com/g4klx/MMDVMHost.git "${BUILD_DIR}/MMDVMHost"
-build_make_target "${BUILD_DIR}/MMDVMHost"
+
+build_mmdvmhost() {
+  local src="${BUILD_DIR}/MMDVMHost"
+  local use_oled_makefile=0
+
+  # If upstream MMDVMHost ships Makefile.Pi.OLED, try building ArduiPi_OLED + OLED target
+  if [[ -f "${src}/Makefile.Pi.OLED" ]] && [[ -r /proc/device-tree/model ]]; then
+    log "Detected Makefile.Pi.OLED on Raspberry Pi — attempting ArduiPi_OLED build..."
+    if git clone --depth 1 https://github.com/hallard/ArduiPi_OLED.git "${BUILD_DIR}/ArduiPi_OLED"; then
+      if (cd "${BUILD_DIR}/ArduiPi_OLED" && make -j"${BUILD_JOBS}" && make install && ldconfig); then
+        use_oled_makefile=1
+      else
+        log "ArduiPi_OLED build skipped on this platform — falling back to standard MMDVMHost Makefile."
+      fi
+    fi
+  fi
+
+  pushd "${src}" >/dev/null
+  if [[ -f Makefile ]] && grep -q '^GitVersion\.h:' Makefile; then
+    make GitVersion.h
+  fi
+  if [[ "${use_oled_makefile}" -eq 1 ]]; then
+    if ! make -f Makefile.Pi.OLED -j"${BUILD_JOBS}"; then
+      log "Makefile.Pi.OLED failed — falling back to standard Makefile."
+      make clean || true
+      make -j"${BUILD_JOBS}"
+    fi
+  else
+    make -j"${BUILD_JOBS}"
+  fi
+  popd >/dev/null
+}
+
+build_mmdvmhost
 install_compiled_binary "${BUILD_DIR}/MMDVMHost" "MMDVMHost" "MMDVMHost" "MMDVM-Host"
 
 log "Building YSFGateway..."
@@ -394,14 +444,30 @@ for unit in dockstar-web.service mmdvmhost.service ysfgateway.service p25gateway
   install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
 done
 
-# Grant gpio supplementary group to mmdvmhost.service on Raspberry Pi systems
+# Grant gpio/i2c supplementary groups to mmdvmhost.service & dockstar-web.service when present
+MMDVM_EXTRA_GROUPS="dialout"
 if getent group gpio >/dev/null; then
+  MMDVM_EXTRA_GROUPS="${MMDVM_EXTRA_GROUPS} gpio"
+fi
+if getent group i2c >/dev/null; then
+  MMDVM_EXTRA_GROUPS="${MMDVM_EXTRA_GROUPS} i2c"
+fi
+if [[ "${MMDVM_EXTRA_GROUPS}" != "dialout" ]]; then
   install -d -m 0755 /etc/systemd/system/mmdvmhost.service.d
-  cat > /etc/systemd/system/mmdvmhost.service.d/gpio.conf <<'EOF'
+  cat > /etc/systemd/system/mmdvmhost.service.d/gpio.conf <<EOF
 [Service]
-SupplementaryGroups=dialout gpio
+SupplementaryGroups=${MMDVM_EXTRA_GROUPS}
 EOF
   chmod 0644 /etc/systemd/system/mmdvmhost.service.d/gpio.conf
+fi
+
+if getent group i2c >/dev/null; then
+  install -d -m 0755 /etc/systemd/system/dockstar-web.service.d
+  cat > /etc/systemd/system/dockstar-web.service.d/i2c.conf <<'EOF'
+[Service]
+SupplementaryGroups=dialout i2c
+EOF
+  chmod 0644 /etc/systemd/system/dockstar-web.service.d/i2c.conf
 fi
 
 SUDOERS_TMP="${BUILD_DIR}/dockstar.sudoers"

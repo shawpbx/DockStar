@@ -296,12 +296,15 @@ function readConfigFromDisk() {
 
   const existingPw = (s['DMR Network']?.['Password'] || '').trim();
   const rawType = (s['DMR Network']?.['Type'] || 'Direct').trim();
+  const rawDisplay = (s['General']?.['Display'] || 'None').trim();
+  const displayMode: 'None' | 'OLED' = rawDisplay.toLowerCase() === 'oled' ? 'OLED' : 'None';
 
   return {
     iniPath: MMDVM_INI_PATH,
     callsign: s['General']?.['Callsign'] || 'N0CALL',
     dmrId: getInt('General', 'Id', 1234567),
     duplex: getBool('General', 'Duplex', false),
+    display: displayMode,
     timeout: getInt('General', 'Timeout', 180),
     rfModeHang: getInt('General', 'RFModeHang', 10),
     rxFrequency: getInt('Modem', 'RXFrequency', 0) || getInt('Info', 'RXFrequency', 430000000),
@@ -339,6 +342,14 @@ function readConfigFromDisk() {
       rxLevel: getInt('Modem', 'RXLevel', 50),
       txLevel: getInt('Modem', 'TXLevel', 50),
       rfLevel: getInt('Modem', 'RFLevel', 100),
+    },
+    oled: {
+      type: Math.max(0, Math.min(6, getInt('OLED', 'Type', 3))),
+      brightness: Math.max(0, Math.min(255, getInt('OLED', 'Brightness', 0))),
+      invert: getBool('OLED', 'Invert', false),
+      scroll: getBool('OLED', 'Scroll', true),
+      rotate: getBool('OLED', 'Rotate', false),
+      logoScreensaver: getBool('OLED', 'LogoScreensaver', true),
     },
     dmrNetwork: {
       type: rawType.toLowerCase() === 'gateway' ? 'Gateway' : 'Direct',
@@ -397,7 +408,12 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
 
   const modes = (body.modes && typeof body.modes === 'object' ? body.modes : {}) as Record<string, unknown>;
   const modemRaw = (body.modem && typeof body.modem === 'object' ? body.modem : {}) as Record<string, unknown>;
+  const oledRaw = (body.oled && typeof body.oled === 'object' ? body.oled : {}) as Record<string, unknown>;
   const dmrNetRaw = (body.dmrNetwork && typeof body.dmrNetwork === 'object' ? body.dmrNetwork : {}) as Record<string, unknown>;
+
+  const displayMode = String(body.display ?? 'None').trim().toLowerCase() === 'oled' ? 'OLED' : 'None';
+  const oledType = Math.max(0, Math.min(6, Math.round(Number(oledRaw.type ?? 3))));
+  const oledBrightness = Math.max(0, Math.min(255, Math.round(Number(oledRaw.brightness ?? 0))));
 
   const protocol = String(modemRaw.protocol ?? 'uart').toLowerCase();
   if (protocol !== 'uart' && protocol !== 'i2c') {
@@ -454,6 +470,7 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
       Callsign: callsign,
       Id: String(dmrId),
       Duplex: duplex ? '1' : '0',
+      Display: displayMode,
       Timeout: String(timeout),
       RFModeHang: String(rfModeHang),
     },
@@ -483,6 +500,14 @@ function validateAndWriteConfig(body: Record<string, unknown>) {
       RXLevel: String(rxLevel),
       TXLevel: String(txLevel),
       RFLevel: String(rfLevel),
+    },
+    OLED: {
+      Type: String(oledType),
+      Brightness: String(oledBrightness),
+      Invert: oledRaw.invert ? '1' : '0',
+      Scroll: oledRaw.scroll === false ? '0' : '1',
+      Rotate: oledRaw.rotate ? '1' : '0',
+      LogoScreensaver: oledRaw.logoScreensaver === false ? '0' : '1',
     },
     DMR: {
       Enable: modes.dmr ? '1' : '0',
@@ -1172,8 +1197,33 @@ async function startServer() {
       );
     }
 
+    const i2cDevices: Array<{ path: string; accessible: boolean; simulated: boolean }> = [];
+    try {
+      if (fs.existsSync('/dev')) {
+        for (const name of fs.readdirSync('/dev').sort()) {
+          if (!/^i2c-\d+$/.test(name)) continue;
+          const i2cPath = `/dev/${name}`;
+          let accessible = false;
+          try {
+            fs.accessSync(i2cPath, fs.constants.R_OK | fs.constants.W_OK);
+            accessible = true;
+          } catch {
+            accessible = false;
+          }
+          i2cDevices.push({ path: i2cPath, accessible, simulated: false });
+        }
+      }
+    } catch {
+      // Unable to enumerate /dev/i2c-*
+    }
+
+    if (i2cDevices.length === 0 && MOCK_MODE) {
+      i2cDevices.push({ path: '/dev/i2c-1', accessible: true, simulated: true });
+    }
+
     res.json({
       devices,
+      i2cDevices,
       usbBusMounted: fs.existsSync('/dev/bus/usb'),
       mockMode: MOCK_MODE,
     });

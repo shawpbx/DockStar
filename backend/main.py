@@ -179,10 +179,22 @@ class DmrNetworkConfig(BaseModel):
         return v.replace("\r", "").replace("\n", "")
 
 
+class OledConfig(BaseModel):
+    """MMDVM [OLED] section (Type=3 for 0.96" SSD1306 I2C, Type=6 for 1.3" SH1106 I2C)."""
+
+    type: int = Field(3, ge=0, le=6)
+    brightness: int = Field(0, ge=0, le=255)
+    invert: bool = False
+    scroll: bool = True
+    rotate: bool = False
+    logoScreensaver: bool = True
+
+
 class MmdvmConfigPayload(BaseModel):
     callsign: str = Field(..., min_length=3, max_length=12)
     dmrId: int = Field(..., ge=1, le=16777215)
     duplex: bool = False
+    display: Literal["None", "OLED"] = "None"
     timeout: int = Field(180, ge=0, le=3600)
     rfModeHang: int = Field(10, ge=0, le=120)
     rxFrequency: int = Field(..., ge=50_000_000, le=1_300_000_000)
@@ -196,6 +208,7 @@ class MmdvmConfigPayload(BaseModel):
     dmrColorCode: int = Field(1, ge=0, le=15)
     modes: ModeToggles
     modem: ModemConfig = Field(default_factory=ModemConfig)
+    oled: OledConfig = Field(default_factory=OledConfig)
     dmrNetwork: DmrNetworkConfig = Field(default_factory=DmrNetworkConfig)
 
     @field_validator("callsign")
@@ -264,11 +277,15 @@ def read_config_dict() -> dict:
     raw_type = parser.get("DMR Network", "Type", fallback="Direct").strip()
     dmr_net_type = "Gateway" if raw_type.lower() == "gateway" else "Direct"
 
+    raw_display = parser.get("General", "Display", fallback="None").strip()
+    display_mode = "OLED" if raw_display.lower() == "oled" else "None"
+
     return {
         "iniPath": str(MMDVM_INI_PATH),
         "callsign": parser.get("General", "Callsign", fallback="N0CALL").strip(),
         "dmrId": _get_int(parser, "General", "Id", 1234567),
         "duplex": _get_bool(parser, "General", "Duplex", False),
+        "display": display_mode,
         "timeout": _get_int(parser, "General", "Timeout", 180),
         "rfModeHang": _get_int(parser, "General", "RFModeHang", 10),
         "rxFrequency": _get_int(parser, "Modem", "RXFrequency", 0) or _get_int(parser, "Info", "RXFrequency", 430000000),
@@ -307,6 +324,14 @@ def read_config_dict() -> dict:
             "txLevel": _get_int(parser, "Modem", "TXLevel", 50),
             "rfLevel": _get_int(parser, "Modem", "RFLevel", 100),
         },
+        "oled": {
+            "type": max(0, min(6, _get_int(parser, "OLED", "Type", 3))),
+            "brightness": max(0, min(255, _get_int(parser, "OLED", "Brightness", 0))),
+            "invert": _get_bool(parser, "OLED", "Invert", False),
+            "scroll": _get_bool(parser, "OLED", "Scroll", True),
+            "rotate": _get_bool(parser, "OLED", "Rotate", False),
+            "logoScreensaver": _get_bool(parser, "OLED", "LogoScreensaver", True),
+        },
         "dmrNetwork": {
             "type": dmr_net_type,
             "remoteAddress": parser.get("DMR Network", "RemoteAddress", fallback="3102.master.brandmeister.network").strip(),
@@ -343,6 +368,7 @@ def write_config_preserving_comments(payload: MmdvmConfigPayload) -> None:
             "Callsign": payload.callsign,
             "Id": str(payload.dmrId),
             "Duplex": "1" if payload.duplex else "0",
+            "Display": payload.display,
             "Timeout": str(payload.timeout),
             "RFModeHang": str(payload.rfModeHang),
         },
@@ -372,6 +398,14 @@ def write_config_preserving_comments(payload: MmdvmConfigPayload) -> None:
             "RXLevel": str(payload.modem.rxLevel),
             "TXLevel": str(payload.modem.txLevel),
             "RFLevel": str(payload.modem.rfLevel),
+        },
+        "OLED": {
+            "Type": str(payload.oled.type),
+            "Brightness": str(payload.oled.brightness),
+            "Invert": "1" if payload.oled.invert else "0",
+            "Scroll": "1" if payload.oled.scroll else "0",
+            "Rotate": "1" if payload.oled.rotate else "0",
+            "LogoScreensaver": "1" if payload.oled.logoScreensaver else "0",
         },
         "DMR": {
             "Enable": "1" if payload.modes.dmr else "0",
@@ -908,8 +942,28 @@ def scan_usb_serial_devices() -> dict:
             ]
         )
 
+    i2c_devices: list[dict] = []
+    if dev_root.is_dir():
+        try:
+            for entry in sorted(dev_root.iterdir(), key=lambda p: p.name):
+                if re.match(r"^i2c-\d+$", entry.name):
+                    i2c_str = str(entry)
+                    i2c_devices.append(
+                        {
+                            "path": i2c_str,
+                            "accessible": os.access(i2c_str, os.R_OK | os.W_OK),
+                            "simulated": False,
+                        }
+                    )
+        except OSError:
+            pass
+
+    if not i2c_devices and MOCK_MODE:
+        i2c_devices.append({"path": "/dev/i2c-1", "accessible": True, "simulated": True})
+
     return {
         "devices": devices,
+        "i2cDevices": i2c_devices,
         "usbBusMounted": Path("/dev/bus/usb").exists(),
         "mockMode": MOCK_MODE,
     }

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Code2, Eye, EyeOff, RefreshCw, RotateCw, Save, Usb } from 'lucide-react';
+import { Code2, Eye, EyeOff, Monitor, RefreshCw, RotateCw, Save, Usb } from 'lucide-react';
 import type {
   DmrNetworkConfig,
+  I2cBusDevice,
   MmdvmConfig,
   MmdvmConfigSavePayload,
   ModeToggles,
   ModemConfig,
+  OledConfig,
   UsbSerialDevice,
 } from '../types';
 
@@ -176,6 +178,16 @@ const MODEM_PRESETS: ModemPreset[] = [
 const BAUD_RATES = [9600, 19200, 38400, 57600, 115200, 230400, 460800];
 const COMMON_PORTS = ['/dev/ttyACM0', '/dev/ttyACM1', '/dev/ttyAMA0', '/dev/serial0', '/dev/ttyUSB0', '/dev/ttyS0'];
 
+const OLED_TYPES: Array<{ value: number; label: string }> = [
+  { value: 3, label: 'Type 3 — 0.96" OLED (SSD1306 128×64 I2C · Most Common)' },
+  { value: 6, label: 'Type 6 — 1.3" OLED (SH1106 128×64 I2C)' },
+  { value: 2, label: 'Type 2 — 0.91" OLED (SSD1306 128×32 I2C)' },
+  { value: 0, label: 'Type 0 — Adafruit 128×32 SPI' },
+  { value: 1, label: 'Type 1 — Adafruit 128×64 SPI' },
+  { value: 4, label: 'Type 4 — Seeed 96×96 I2C' },
+  { value: 5, label: 'Type 5 — SH1106 128×64 SPI' },
+];
+
 function detectModemPreset(modem: ModemConfig, duplex: boolean): string {
   for (const preset of MODEM_PRESETS) {
     const s = preset.settings;
@@ -343,6 +355,7 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
   const [showRaw, setShowRaw] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [usbDevices, setUsbDevices] = useState<UsbSerialDevice[]>([]);
+  const [i2cDevices, setI2cDevices] = useState<I2cBusDevice[]>([]);
   const [usbBusMounted, setUsbBusMounted] = useState(false);
   const [scanningUsb, setScanningUsb] = useState(false);
   const [usbScanError, setUsbScanError] = useState<string | null>(null);
@@ -357,9 +370,10 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
       }
       const data = await res.json();
       setUsbDevices(Array.isArray(data.devices) ? data.devices : []);
+      setI2cDevices(Array.isArray(data.i2cDevices) ? data.i2cDevices : []);
       setUsbBusMounted(Boolean(data.usbBusMounted));
     } catch {
-      setUsbScanError('Unable to scan USB serial ports.');
+      setUsbScanError('Unable to scan USB / GPIO serial ports.');
     } finally {
       setScanningUsb(false);
     }
@@ -418,6 +432,20 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
         ...prev,
         modem: {
           ...prev.modem,
+          [key]: value,
+        },
+      };
+    });
+  };
+
+  const updateOled = <K extends keyof OledConfig>(key: K, value: OledConfig[K]) => {
+    setValidationError(null);
+    setForm((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        oled: {
+          ...prev.oled,
           [key]: value,
         },
       };
@@ -1123,6 +1151,155 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
                 </button>
               );
             })}
+          </div>
+        </div>
+
+        {/* Section 3b: OLED Hardware Display */}
+        <div className="p-6 space-y-5">
+          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+            <div>
+              <div className="flex items-center gap-2">
+                <Monitor className="h-4 w-4 text-cyan-400 shrink-0" />
+                <h3 className="text-sm font-semibold text-slate-100">OLED Display</h3>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Writes <span className="font-mono text-slate-300">Display=OLED</span> in{' '}
+                <span className="font-mono text-slate-300">[General]</span> and pairs with the{' '}
+                <span className="font-mono text-slate-300">[OLED]</span> block (Type 3 for 0.96&quot;, Type 6 for
+                1.3&quot;).
+              </p>
+            </div>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={form.display === 'OLED'}
+              onClick={() => updateField('display', form.display === 'OLED' ? 'None' : 'OLED')}
+              className="inline-flex items-center gap-3 self-start md:self-auto text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 rounded"
+            >
+              <span className="text-slate-300 font-medium">Enable OLED Display</span>
+              <span
+                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                  form.display === 'OLED' ? 'bg-cyan-500' : 'bg-[#243247]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                    form.display === 'OLED' ? 'translate-x-4.5' : 'translate-x-1'
+                  }`}
+                />
+              </span>
+              <span
+                className={`w-12 text-left font-mono ${
+                  form.display === 'OLED' ? 'text-cyan-300' : 'text-slate-500'
+                }`}
+              >
+                {form.display}
+              </span>
+            </button>
+          </div>
+
+          <div
+            className={`space-y-5 transition-opacity ${
+              form.display === 'OLED' ? 'opacity-100' : 'opacity-50'
+            }`}
+          >
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+              <label className="block space-y-1.5 md:col-span-2">
+                <span className="text-xs font-medium text-slate-300">OLED Panel Type ([OLED] Type)</span>
+                <select
+                  value={form.oled.type}
+                  onChange={(e) => updateOled('type', Number.parseInt(e.target.value, 10))}
+                  disabled={form.display !== 'OLED'}
+                  className="w-full h-10 px-3 text-sm bg-[#0B1018] border border-[#243247] rounded-md text-slate-100 disabled:cursor-not-allowed focus:outline-none focus:border-cyan-500"
+                >
+                  {OLED_TYPES.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-slate-300">Brightness (0–255, 0 = default)</span>
+                <input
+                  type="number"
+                  value={form.oled.brightness}
+                  onChange={(e) =>
+                    updateOled('brightness', Math.max(0, Math.min(255, Number.parseInt(e.target.value, 10) || 0)))
+                  }
+                  min={0}
+                  max={255}
+                  disabled={form.display !== 'OLED'}
+                  className="w-full h-10 px-3 font-mono text-sm tabular-nums bg-[#0B1018] border border-[#243247] rounded-md text-slate-100 disabled:cursor-not-allowed focus:outline-none focus:border-cyan-500"
+                />
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-8 gap-y-3">
+              {(
+                [
+                  ['scroll', 'Scroll (Burn-in Protection)'],
+                  ['logoScreensaver', 'Logo Screensaver'],
+                  ['rotate', 'Rotate 180°'],
+                  ['invert', 'Invert Colors'],
+                ] as const
+              ).map(([key, label]) => {
+                const enabled = form.oled[key];
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    role="switch"
+                    aria-checked={enabled}
+                    disabled={form.display !== 'OLED'}
+                    onClick={() => updateOled(key, !enabled)}
+                    className="inline-flex items-center gap-2.5 text-xs disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 rounded"
+                  >
+                    <span className="text-slate-300 font-medium">{label}</span>
+                    <span
+                      className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                        enabled ? 'bg-cyan-500' : 'bg-[#243247]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                          enabled ? 'translate-x-4.5' : 'translate-x-1'
+                        }`}
+                      />
+                    </span>
+                    <span className={`w-7 text-left font-mono ${enabled ? 'text-cyan-300' : 'text-slate-500'}`}>
+                      {enabled ? 'On' : 'Off'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Detected I2C Bus Status */}
+            <div className="px-4 py-2.5 border border-[#1F2A3C] bg-[#0B1018] rounded-md flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="text-slate-400">Host I2C Bus:</span>
+                {i2cDevices.length > 0 ? (
+                  i2cDevices.map((bus) => (
+                    <span key={bus.path} className="font-mono text-slate-200">
+                      {bus.path}{' '}
+                      <span className={bus.accessible ? 'text-emerald-400' : 'text-rose-400'}>
+                        ({bus.accessible ? 'Ready' : 'No Permission'})
+                      </span>
+                      {bus.simulated && <span className="text-amber-400"> · Mock</span>}
+                    </span>
+                  ))
+                ) : (
+                  <span className="text-slate-400">
+                    No <span className="font-mono text-slate-300">/dev/i2c-*</span> detected — run{' '}
+                    <span className="font-mono text-slate-300">install.sh</span> and reboot to enable I2C.
+                  </span>
+                )}
+              </div>
+              <span className="font-mono text-slate-500">Verify OLED: sudo i2cdetect -y 1</span>
+            </div>
           </div>
         </div>
 

@@ -69,6 +69,21 @@ export interface UsbSerialDevice {
   simulated?: boolean;
 }
 
+export interface I2cBusDevice {
+  path: string;
+  accessible: boolean;
+  simulated?: boolean;
+}
+
+export interface OledConfig {
+  type: number;
+  brightness: number;
+  invert: boolean;
+  scroll: boolean;
+  rotate: boolean;
+  logoScreensaver: boolean;
+}
+
 export interface DmrNetworkConfig {
   type: 'Direct' | 'Gateway';
   remoteAddress: string;
@@ -97,6 +112,7 @@ export interface MmdvmConfig {
   callsign: string;
   dmrId: number;
   duplex: boolean;
+  display: 'None' | 'OLED';
   timeout: number;
   rfModeHang: number;
   rxFrequency: number;
@@ -110,6 +126,7 @@ export interface MmdvmConfig {
   dmrColorCode: number;
   modes: ModeToggles;
   modem: ModemConfig;
+  oled: OledConfig;
   dmrNetwork: DmrNetworkConfig;
   rawIni: string;
 }

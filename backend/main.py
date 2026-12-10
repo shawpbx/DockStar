@@ -809,10 +809,20 @@ def _lookup_usb_sysfs_metadata(dev_name: str) -> tuple[Optional[str], Optional[s
 
 
 def scan_usb_serial_devices() -> dict:
-    """Enumerate host-attached USB/UART serial modems safely via /dev and /sys."""
+    """Enumerate host-attached USB and Raspberry Pi GPIO UART serial modems safely via /dev and /sys."""
     dev_root = Path("/dev")
     by_id_dir = Path("/dev/serial/by-id")
     by_id_map: dict[str, str] = {}
+    serial0_target: Optional[str] = None
+
+    serial0_path = dev_root / "serial0"
+    if serial0_path.exists():
+        try:
+            resolved_serial0 = serial0_path.resolve(strict=True)
+            if resolved_serial0.parent == dev_root and SERIAL_DEV_NAME_RE.match(resolved_serial0.name):
+                serial0_target = str(resolved_serial0)
+        except OSError:
+            serial0_target = None
 
     if by_id_dir.is_dir():
         try:
@@ -840,19 +850,26 @@ def scan_usb_serial_devices() -> dict:
         dev_str = str(dev_path)
         manufacturer, product = _lookup_usb_sysfs_metadata(dev_path.name)
         by_id_path = by_id_map.get(dev_str)
+        is_pi_gpio_uart = serial0_target == dev_str
+        if is_pi_gpio_uart and not by_id_path:
+            by_id_path = "/dev/serial0"
 
         if product and manufacturer:
             label = f"{manufacturer} {product}"
         elif product:
             label = product
+        elif is_pi_gpio_uart:
+            label = f"Raspberry Pi GPIO UART ({dev_path.name} · GPIO 14/15)"
         elif by_id_path:
             label = Path(by_id_path).name.replace("usb-", "").replace("_", " ")
+        elif dev_path.name == "ttyAMA10":
+            label = "Raspberry Pi 5 Debug UART (ttyAMA10 · not GPIO header)"
         elif dev_path.name.startswith("ttyACM"):
             label = f"USB CDC-ACM Modem ({dev_path.name})"
         elif dev_path.name.startswith("ttyUSB"):
             label = f"USB Serial Adapter ({dev_path.name})"
         else:
-            label = f"UART Serial Device ({dev_path.name})"
+            label = f"GPIO / UART Serial Device ({dev_path.name})"
 
         accessible = os.access(dev_str, os.R_OK | os.W_OK)
         devices.append(
@@ -860,24 +877,35 @@ def scan_usb_serial_devices() -> dict:
                 "path": dev_str,
                 "byIdPath": by_id_path,
                 "label": label,
-                "manufacturer": manufacturer,
-                "product": product,
+                "manufacturer": manufacturer or ("Raspberry Pi GPIO" if is_pi_gpio_uart else None),
+                "product": product or ("PL011 Hardware UART" if is_pi_gpio_uart else None),
                 "accessible": accessible,
                 "simulated": False,
             }
         )
 
     if not devices and MOCK_MODE:
-        devices.append(
-            {
-                "path": "/dev/ttyACM0",
-                "byIdPath": "/dev/serial/by-id/usb-STMicroelectronics_MMDVM_HS_ZUMspot-if00",
-                "label": "ZUM Radio ZUMspot-USB (Simulated)",
-                "manufacturer": "ZUM Radio / STMicroelectronics",
-                "product": "ZUMspot-USB ADF7021",
-                "accessible": True,
-                "simulated": True,
-            }
+        devices.extend(
+            [
+                {
+                    "path": "/dev/ttyACM0",
+                    "byIdPath": "/dev/serial/by-id/usb-STMicroelectronics_MMDVM_HS_ZUMspot-if00",
+                    "label": "ZUM Radio ZUMspot-USB (Simulated)",
+                    "manufacturer": "ZUM Radio / STMicroelectronics",
+                    "product": "ZUMspot-USB ADF7021",
+                    "accessible": True,
+                    "simulated": True,
+                },
+                {
+                    "path": "/dev/ttyAMA0",
+                    "byIdPath": "/dev/serial0",
+                    "label": "Raspberry Pi GPIO UART (ttyAMA0 · GPIO 14/15 · Simulated)",
+                    "manufacturer": "Raspberry Pi GPIO",
+                    "product": "Generic MMDVM_HS Hat (Simplex / Duplex)",
+                    "accessible": True,
+                    "simulated": True,
+                },
+            ]
         )
 
     return {

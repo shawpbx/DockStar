@@ -188,6 +188,72 @@ fi
 usermod -aG mmdvm,dialout dockstar
 
 # ---------------------------------------------------------------------------
+# 3b. Configure Raspberry Pi 4/5 GPIO UART (/dev/ttyAMA0 & /dev/serial0)
+# ---------------------------------------------------------------------------
+NEEDS_REBOOT=0
+
+configure_raspberry_pi_gpio_uart() {
+  if [[ "${SKIP_GPIO_UART:-0}" == "1" ]]; then
+    log "SKIP_GPIO_UART=1 set — skipping Raspberry Pi GPIO UART configuration."
+    return 0
+  fi
+  if [[ ! -r /proc/device-tree/model ]]; then
+    return 0
+  fi
+  local pi_model
+  pi_model="$(tr -d '\0' </proc/device-tree/model)"
+  if [[ "${pi_model}" != *"Raspberry Pi"* ]]; then
+    return 0
+  fi
+
+  local boot_dir=""
+  if [[ -f /boot/firmware/config.txt ]]; then
+    boot_dir="/boot/firmware"
+  elif [[ -f /boot/config.txt ]]; then
+    boot_dir="/boot"
+  else
+    log "Detected ${pi_model}, but boot config.txt was not found — skipping GPIO UART setup."
+    return 0
+  fi
+
+  local cfg="${boot_dir}/config.txt"
+  local cmdline="${boot_dir}/cmdline.txt"
+  log "Detected ${pi_model} — configuring GPIO pins 14/15 UART (/dev/ttyAMA0) for MMDVM hats..."
+
+  # Free GPIO UART from Linux serial login console
+  systemctl disable --now serial-getty@ttyAMA0.service serial-getty@serial0.service 2>/dev/null || true
+  systemctl mask serial-getty@ttyAMA0.service serial-getty@serial0.service 2>/dev/null || true
+
+  if [[ -f "${cmdline}" ]] && grep -Eq '(^|[[:space:]])console=(serial0|ttyAMA0),[0-9]+' "${cmdline}"; then
+    [[ -f "${cmdline}.dockstar.bak" ]] || cp -a "${cmdline}" "${cmdline}.dockstar.bak"
+    sed -i -E 's/(^|[[:space:]])console=(serial0|ttyAMA0),[0-9]+//g; s/[[:space:]]+/ /g; s/^ //; s/ $//' "${cmdline}"
+    NEEDS_REBOOT=1
+  fi
+
+  [[ -f "${cfg}.dockstar.bak" ]] || cp -a "${cfg}" "${cfg}.dockstar.bak"
+
+  if [[ "${pi_model}" == *"Raspberry Pi 5"* ]]; then
+    # Raspberry Pi 5 RP1 exposes hardware PL011 UART0 on GPIO 14/15 via dtparam=uart0=on
+    if ! grep -Eq '^[[:space:]]*dtparam=uart0=on([[:space:]]|$)' "${cfg}"; then
+      printf '\n# DockStar: enable Raspberry Pi 5 GPIO 14/15 UART0 (/dev/ttyAMA0) for MMDVM GPIO hats\ndtparam=uart0=on\n' >> "${cfg}"
+      NEEDS_REBOOT=1
+    fi
+  else
+    # Raspberry Pi 4 and earlier: route hardware PL011 (/dev/ttyAMA0) to GPIO 14/15
+    if ! grep -Eq '^[[:space:]]*enable_uart=1([[:space:]]|$)' "${cfg}"; then
+      printf '\n# DockStar: enable Raspberry Pi GPIO 14/15 UART (/dev/ttyAMA0) for MMDVM GPIO hats\nenable_uart=1\n' >> "${cfg}"
+      NEEDS_REBOOT=1
+    fi
+    if ! grep -Eq '^[[:space:]]*dtoverlay=(miniuart-bt|disable-bt|pi3-miniuart-bt|pi3-disable-bt)([[:space:]]|$)' "${cfg}"; then
+      printf 'dtoverlay=miniuart-bt\n' >> "${cfg}"
+      NEEDS_REBOOT=1
+    fi
+  fi
+}
+
+configure_raspberry_pi_gpio_uart
+
+# ---------------------------------------------------------------------------
 # 4. Configure Local Loopback Mosquitto MQTT Broker (127.0.0.1:1883)
 # ---------------------------------------------------------------------------
 log "Configuring loopback-only Mosquitto MQTT broker..."
@@ -328,6 +394,16 @@ for unit in dockstar-web.service mmdvmhost.service ysfgateway.service p25gateway
   install -m 0644 "${INSTALL_DIR}/systemd/${unit}" "/etc/systemd/system/${unit}"
 done
 
+# Grant gpio supplementary group to mmdvmhost.service on Raspberry Pi systems
+if getent group gpio >/dev/null; then
+  install -d -m 0755 /etc/systemd/system/mmdvmhost.service.d
+  cat > /etc/systemd/system/mmdvmhost.service.d/gpio.conf <<'EOF'
+[Service]
+SupplementaryGroups=dialout gpio
+EOF
+  chmod 0644 /etc/systemd/system/mmdvmhost.service.d/gpio.conf
+fi
+
 SUDOERS_TMP="${BUILD_DIR}/dockstar.sudoers"
 cat > "${SUDOERS_TMP}" <<'EOF'
 # Allow dockstar web service to start/stop/restart ONLY DockStar radio services
@@ -417,7 +493,7 @@ cat <<EOF
 
  Next steps:
    1. Open http://${HOST_IP}:8000 -> Configuration
-   2. Set your Callsign, DMR ID, TX/RX Frequency, and USB/GPIO Modem Port
+   2. Set your Callsign, DMR ID, TX/RX Frequency, and Hardware Profile (USB or Pi GPIO Simplex/Duplex)
    3. Enable your desired digital modes and click "Save & Restart MMDVMHost"
 
  Useful commands:
@@ -426,3 +502,9 @@ cat <<EOF
    tail -f ${LOG_DIR}/mmdvmhost-stdout.log
 ========================================================================
 EOF
+
+if [[ "${NEEDS_REBOOT}" -eq 1 ]]; then
+  echo ""
+  echo "[DockStar] IMPORTANT: Raspberry Pi GPIO UART (/dev/ttyAMA0) settings were updated."
+  echo "[DockStar] Please run 'sudo reboot' before using a GPIO Simplex or Duplex MMDVM hat."
+fi

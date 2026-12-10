@@ -1057,6 +1057,19 @@ async function startServer() {
   app.get('/api/modem/devices', (_req: Request, res: Response) => {
     const byIdMap = new Map<string, string>();
     const byIdDir = '/dev/serial/by-id';
+    let serial0Target: string | null = null;
+
+    try {
+      if (fs.existsSync('/dev/serial0')) {
+        const resolved = fs.realpathSync('/dev/serial0');
+        if (path.dirname(resolved) === '/dev' && SERIAL_DEV_NAME_RE.test(path.basename(resolved))) {
+          serial0Target = resolved;
+        }
+      }
+    } catch {
+      serial0Target = null;
+    }
+
     try {
       if (fs.existsSync(byIdDir)) {
         for (const name of fs.readdirSync(byIdDir).sort()) {
@@ -1091,21 +1104,26 @@ async function startServer() {
           if (!SERIAL_DEV_NAME_RE.test(name)) continue;
           const devPath = `/dev/${name}`;
           const { manufacturer, product } = lookupUsbSysfsMetadata(name);
-          const byIdPath = byIdMap.get(devPath) ?? null;
+          const isPiGpioUart = serial0Target === devPath;
+          const byIdPath = byIdMap.get(devPath) ?? (isPiGpioUart ? '/dev/serial0' : null);
 
           let label: string;
           if (product && manufacturer) {
             label = `${manufacturer} ${product}`;
           } else if (product) {
             label = product;
+          } else if (isPiGpioUart) {
+            label = `Raspberry Pi GPIO UART (${name} · GPIO 14/15)`;
           } else if (byIdPath) {
             label = path.basename(byIdPath).replace(/^usb-/, '').replace(/_/g, ' ');
+          } else if (name === 'ttyAMA10') {
+            label = 'Raspberry Pi 5 Debug UART (ttyAMA10 · not GPIO header)';
           } else if (name.startsWith('ttyACM')) {
             label = `USB CDC-ACM Modem (${name})`;
           } else if (name.startsWith('ttyUSB')) {
             label = `USB Serial Adapter (${name})`;
           } else {
-            label = `UART Serial Device (${name})`;
+            label = `GPIO / UART Serial Device (${name})`;
           }
 
           let accessible = false;
@@ -1120,8 +1138,8 @@ async function startServer() {
             path: devPath,
             byIdPath,
             label,
-            manufacturer,
-            product,
+            manufacturer: manufacturer ?? (isPiGpioUart ? 'Raspberry Pi GPIO' : null),
+            product: product ?? (isPiGpioUart ? 'PL011 Hardware UART' : null),
             accessible,
             simulated: false,
           });
@@ -1132,15 +1150,26 @@ async function startServer() {
     }
 
     if (devices.length === 0 && MOCK_MODE) {
-      devices.push({
-        path: '/dev/ttyACM0',
-        byIdPath: '/dev/serial/by-id/usb-STMicroelectronics_MMDVM_HS_ZUMspot-if00',
-        label: 'ZUM Radio ZUMspot-USB (Simulated)',
-        manufacturer: 'ZUM Radio / STMicroelectronics',
-        product: 'ZUMspot-USB ADF7021',
-        accessible: true,
-        simulated: true,
-      });
+      devices.push(
+        {
+          path: '/dev/ttyACM0',
+          byIdPath: '/dev/serial/by-id/usb-STMicroelectronics_MMDVM_HS_ZUMspot-if00',
+          label: 'ZUM Radio ZUMspot-USB (Simulated)',
+          manufacturer: 'ZUM Radio / STMicroelectronics',
+          product: 'ZUMspot-USB ADF7021',
+          accessible: true,
+          simulated: true,
+        },
+        {
+          path: '/dev/ttyAMA0',
+          byIdPath: '/dev/serial0',
+          label: 'Raspberry Pi GPIO UART (ttyAMA0 · GPIO 14/15 · Simulated)',
+          manufacturer: 'Raspberry Pi GPIO',
+          product: 'Generic MMDVM_HS Hat (Simplex / Duplex)',
+          accessible: true,
+          simulated: true,
+        },
+      );
     }
 
     res.json({

@@ -65,14 +65,22 @@ interface ModemPreset {
   id: string;
   label: string;
   description: string;
+  duplex: boolean;
+  slot1: boolean;
+  slot2: boolean;
+  matchPorts?: string[];
   settings: ModemConfig;
 }
 
 const MODEM_PRESETS: ModemPreset[] = [
   {
     id: 'zumspot-usb',
-    label: 'ZUM Radio ZUMspot-USB (Default)',
-    description: 'ADF7021 USB hotspot on /dev/ttyACM0 · 115200 baud · standard non-inverted polarity',
+    label: 'ZUM Radio ZUMspot-USB (Simplex USB)',
+    description:
+      'ADF7021 USB hotspot on /dev/ttyACM0 · 115200 baud · Simplex (Duplex=0, DMR Slot 2)',
+    duplex: false,
+    slot1: false,
+    slot2: true,
     settings: {
       protocol: 'uart',
       uartPort: '/dev/ttyACM0',
@@ -90,9 +98,14 @@ const MODEM_PRESETS: ModemPreset[] = [
     },
   },
   {
-    id: 'zumspot-gpio',
-    label: 'ZUMspot Raspberry Pi Hat (GPIO)',
-    description: 'ADF7021 GPIO hat on /dev/ttyAMA0 · 115200 baud',
+    id: 'generic-gpio-simplex',
+    label: 'Generic MMDVM_HS Hat — Raspberry Pi GPIO (Simplex)',
+    description:
+      'Single ADF7021 GPIO hat (Generic MMDVM_HS / JumboSPOT / ZUMspot Hat) on Raspberry Pi 4/5 GPIO 14/15 (/dev/ttyAMA0) · 115200 baud · sets Simplex (Duplex=0) & DMR Slot 2',
+    duplex: false,
+    slot1: false,
+    slot2: true,
+    matchPorts: ['/dev/ttyAMA0', '/dev/serial0'],
     settings: {
       protocol: 'uart',
       uartPort: '/dev/ttyAMA0',
@@ -110,9 +123,14 @@ const MODEM_PRESETS: ModemPreset[] = [
     },
   },
   {
-    id: 'mmdvm-hs-duplex',
-    label: 'MMDVM_HS_Dual_Hat (Duplex GPIO)',
-    description: 'Dual ADF7021 GPIO board on /dev/ttyAMA0 · 115200 baud',
+    id: 'generic-gpio-duplex',
+    label: 'Generic MMDVM_HS Dual Hat — Raspberry Pi GPIO (Duplex)',
+    description:
+      'Dual ADF7021 GPIO hat (Generic MMDVM_HS_Dual_Hat) on Raspberry Pi 4/5 GPIO 14/15 (/dev/ttyAMA0) · 115200 baud · sets Full Duplex (Duplex=1) & DMR Slots 1+2 (configure split RX/TX frequencies)',
+    duplex: true,
+    slot1: true,
+    slot2: true,
+    matchPorts: ['/dev/ttyAMA0', '/dev/serial0'],
     settings: {
       protocol: 'uart',
       uartPort: '/dev/ttyAMA0',
@@ -131,8 +149,12 @@ const MODEM_PRESETS: ModemPreset[] = [
   },
   {
     id: 'stm32-dvm-usb',
-    label: 'STM32-DVM / Repeater Board (USB)',
-    description: 'Full-duplex repeater controller on /dev/ttyUSB0 · TX inverted',
+    label: 'STM32-DVM / Repeater Board (Duplex USB)',
+    description:
+      'Full-duplex repeater controller on /dev/ttyUSB0 · 115200 baud · TX inverted · sets Full Duplex (Duplex=1) & DMR Slots 1+2',
+    duplex: true,
+    slot1: true,
+    slot2: true,
     settings: {
       protocol: 'uart',
       uartPort: '/dev/ttyUSB0',
@@ -152,14 +174,18 @@ const MODEM_PRESETS: ModemPreset[] = [
 ];
 
 const BAUD_RATES = [9600, 19200, 38400, 57600, 115200, 230400, 460800];
-const COMMON_PORTS = ['/dev/ttyACM0', '/dev/ttyACM1', '/dev/ttyAMA0', '/dev/ttyUSB0', '/dev/ttyS0'];
+const COMMON_PORTS = ['/dev/ttyACM0', '/dev/ttyACM1', '/dev/ttyAMA0', '/dev/serial0', '/dev/ttyUSB0', '/dev/ttyS0'];
 
-function detectModemPreset(modem: ModemConfig): string {
+function detectModemPreset(modem: ModemConfig, duplex: boolean): string {
   for (const preset of MODEM_PRESETS) {
     const s = preset.settings;
+    const portMatches = preset.matchPorts
+      ? preset.matchPorts.includes(modem.uartPort)
+      : modem.uartPort === s.uartPort;
     if (
+      duplex === preset.duplex &&
       modem.protocol === s.protocol &&
-      modem.uartPort === s.uartPort &&
+      portMatches &&
       modem.uartSpeed === s.uartSpeed &&
       modem.rxInvert === s.rxInvert &&
       modem.txInvert === s.txInvert &&
@@ -438,12 +464,18 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
       if (!prev) return prev;
       return {
         ...prev,
+        duplex: preset.duplex,
         modem: { ...preset.settings },
+        dmrNetwork: {
+          ...prev.dmrNetwork,
+          slot1: preset.slot1,
+          slot2: preset.slot2,
+        },
       };
     });
   };
 
-  const activePresetId = detectModemPreset(form.modem);
+  const activePresetId = detectModemPreset(form.modem, form.duplex);
   const activePresetMeta = MODEM_PRESETS.find((p) => p.id === activePresetId);
   const activeBmServerId = detectBrandMeisterServer(form.dmrNetwork);
 
@@ -757,12 +789,13 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
             <div>
               <h3 className="text-sm font-semibold text-slate-100">MMDVM Modem Hardware</h3>
               <p className="mt-0.5 text-xs text-slate-400">
-                Writes to the <span className="font-mono text-slate-300">[Modem]</span> section. Defaults to{' '}
-                <span className="text-slate-200 font-medium">ZUM Radio ZUMspot-USB</span>.
+                Writes to <span className="font-mono text-slate-300">[Modem]</span>,{' '}
+                <span className="font-mono text-slate-300">[General] Duplex</span>, and DMR TimeSlots. Supports USB and
+                Raspberry Pi 4/5 GPIO Simplex &amp; Duplex hats.
               </p>
             </div>
 
-            <div className="w-full md:w-80 space-y-1.5">
+            <div className="w-full md:w-96 space-y-1.5">
               <label htmlFor="modem-preset" className="block text-xs font-medium text-slate-300">
                 Hardware Profile
               </label>
@@ -790,6 +823,14 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
             <p className="text-xs text-slate-400">
               {activePresetMeta.description}
             </p>
+          )}
+
+          {form.duplex && form.rxFrequency === form.txFrequency && (
+            <div className="px-4 py-2.5 text-xs text-amber-300 bg-amber-950/30 border border-amber-500/30 rounded-md">
+              Duplex mode is enabled, but RX and TX frequencies are currently identical (
+              <span className="font-mono">{(form.rxFrequency / 1_000_000).toFixed(4)} MHz</span>). Set a split
+              frequency pair above (e.g., 5 MHz offset on 70cm) before transmitting on a Duplex GPIO hat.
+            </div>
           )}
 
           {/* Serial Interface Row */}
@@ -867,9 +908,9 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
             <div className="px-4 py-2.5 border-b border-[#1F2A3C] flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <Usb className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
-                <span className="text-xs font-medium text-slate-200">Detected USB / Serial Devices</span>
+                <span className="text-xs font-medium text-slate-200">Detected USB &amp; GPIO Serial Devices</span>
                 <span className="text-xs text-slate-500 font-mono">
-                  {usbBusMounted ? '/dev/bus/usb available' : 'host /dev scan'}
+                  {usbBusMounted ? '/dev/bus/usb + UART scan' : 'host /dev scan'}
                 </span>
               </div>
               <button
@@ -879,7 +920,7 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
                 className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border border-[#243247] bg-[#111722] text-slate-200 hover:bg-[#192232] disabled:opacity-50 transition-colors whitespace-nowrap"
               >
                 <RefreshCw className={`h-3 w-3 text-cyan-400 ${scanningUsb ? 'animate-spin' : ''}`} />
-                <span>{scanningUsb ? 'Scanning...' : 'Scan USB'}</span>
+                <span>{scanningUsb ? 'Scanning...' : 'Scan Ports'}</span>
               </button>
             </div>
 
@@ -887,10 +928,12 @@ export function ConfigEditorView({ config, loading, onSaveConfig }: ConfigEditor
               <div className="px-4 py-3 text-xs text-rose-300">{usbScanError}</div>
             ) : usbDevices.length === 0 ? (
               <div className="px-4 py-3 text-xs text-slate-400 leading-relaxed">
-                No USB serial modems detected under <span className="font-mono text-slate-300">/dev/ttyACM*</span> or{' '}
-                <span className="font-mono text-slate-300">/dev/ttyUSB*</span>. Connect your ZUMspot-USB (or enable the
-                Raspberry Pi GPIO UART at <span className="font-mono text-slate-300">/dev/ttyAMA0</span>) and ensure the{' '}
-                <span className="font-mono text-slate-300">mmdvm</span> user belongs to the{' '}
+                No USB or GPIO serial modems detected under <span className="font-mono text-slate-300">/dev/ttyACM*</span>,{' '}
+                <span className="font-mono text-slate-300">/dev/ttyUSB*</span>, or{' '}
+                <span className="font-mono text-slate-300">/dev/ttyAMA*</span>. Connect a USB modem or enable the
+                Raspberry Pi 4/5 GPIO UART (<span className="font-mono text-slate-300">/dev/ttyAMA0</span> via{' '}
+                <span className="font-mono text-slate-300">install.sh</span> + reboot) and ensure{' '}
+                <span className="font-mono text-slate-300">mmdvm</span> belongs to the{' '}
                 <span className="font-mono text-slate-300">dialout</span> group.
               </div>
             ) : (

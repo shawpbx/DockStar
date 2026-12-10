@@ -1,8 +1,8 @@
-# Stage 1: Build the DockStar web dashboard frontend
-FROM node:22-bookworm-slim AS frontend-builder
+# Stage 1: Build the DockStar web dashboard frontend natively on the host build platform
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS frontend-builder
 WORKDIR /build
 COPY package.json package-lock.json* ./
-RUN npm ci || npm install
+RUN npm install --no-audit --no-fund --legacy-peer-deps
 COPY index.html tsconfig.json vite.config.ts ./
 COPY src ./src
 RUN npm run build

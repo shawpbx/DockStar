@@ -240,29 +240,60 @@ configure_raspberry_pi_gpio_uart() {
 
   [[ -f "${cfg}.dockstar.bak" ]] || cp -a "${cfg}" "${cfg}.dockstar.bak"
 
+  # Build a clean [all]-scoped hardware block.
+  # Stock Raspberry Pi OS 12/13 config.txt ends with [cm4]/[cm5] sections; without [all],
+  # appended UART/I2C directives are silently ignored on Raspberry Pi 4 and Pi 5!
+  local desired_block=""
   if [[ "${pi_model}" == *"Raspberry Pi 5"* ]]; then
-    # Raspberry Pi 5 RP1 exposes hardware PL011 UART0 on GPIO 14/15 via dtparam=uart0=on
-    if ! grep -Eq '^[[:space:]]*dtparam=uart0=on([[:space:]]|$)' "${cfg}"; then
-      printf '\n# DockStar: enable Raspberry Pi 5 GPIO 14/15 UART0 (/dev/ttyAMA0) for MMDVM GPIO hats\ndtparam=uart0=on\n' >> "${cfg}"
+    # Remove uart0_console if present so Linux does not hold /dev/ttyAMA0
+    if grep -Eq '^[[:space:]]*dtparam=uart0_console([[:space:]]|$)' "${cfg}"; then
+      sed -i -E 's/^[[:space:]]*(dtparam=uart0_console.*)$/# \1 # disabled by DockStar/' "${cfg}"
       NEEDS_REBOOT=1
     fi
+    desired_block=$'# --- DockStar Hardware Config ---\n[all]\ndtparam=uart0=on\ndtparam=i2c_arm=on\n# --- End DockStar Hardware Config ---'
   else
     # Raspberry Pi 4 and earlier: route hardware PL011 (/dev/ttyAMA0) to GPIO 14/15
-    if ! grep -Eq '^[[:space:]]*enable_uart=1([[:space:]]|$)' "${cfg}"; then
-      printf '\n# DockStar: enable Raspberry Pi GPIO 14/15 UART (/dev/ttyAMA0) for MMDVM GPIO hats\nenable_uart=1\n' >> "${cfg}"
-      NEEDS_REBOOT=1
-    fi
-    if ! grep -Eq '^[[:space:]]*dtoverlay=(miniuart-bt|disable-bt|pi3-miniuart-bt|pi3-disable-bt)([[:space:]]|$)' "${cfg}"; then
-      printf 'dtoverlay=miniuart-bt\n' >> "${cfg}"
-      NEEDS_REBOOT=1
-    fi
+    systemctl disable --now hciuart.service 2>/dev/null || true
+    desired_block=$'# --- DockStar Hardware Config ---\n[all]\nenable_uart=1\ndtoverlay=disable-bt\ndtparam=i2c_arm=on\n# --- End DockStar Hardware Config ---'
   fi
 
-  # Enable I2C (/dev/i2c-1) for 0.96" SSD1306 / 1.3" SH1106 OLED displays
-  if ! grep -Eq '^[[:space:]]*dtparam=i2c_arm=on([[:space:]]|$)' "${cfg}"; then
-    printf '\n# DockStar: enable Raspberry Pi I2C (/dev/i2c-1) for OLED displays\ndtparam=i2c_arm=on\n' >> "${cfg}"
+  local before_hash after_hash
+  before_hash="$(sha256sum "${cfg}" | awk '{print $1}')"
+
+  # Clean up any previous DockStar block (including legacy un-sectioned lines trapped under [cm4]/[cm5])
+  python3 - "${cfg}" "${desired_block}" <<'PYEOF'
+import re, sys
+from pathlib import Path
+
+cfg_path = Path(sys.argv[1])
+block = sys.argv[2]
+text = cfg_path.read_text(encoding="utf-8", errors="replace")
+
+# Remove previous managed block if present
+text = re.sub(
+    r"\n?# --- DockStar Hardware Config ---.*?# --- End DockStar Hardware Config ---\n?",
+    "\n",
+    text,
+    flags=re.DOTALL,
+)
+# Remove legacy DockStar-appended lines that lacked an [all] section header
+legacy_patterns = [
+    r"\n?# DockStar: enable Raspberry Pi 5 GPIO 14/15 UART0 \(/dev/ttyAMA0\) for MMDVM GPIO hats\ndtparam=uart0=on\n?",
+    r"\n?# DockStar: enable Raspberry Pi GPIO 14/15 UART \(/dev/ttyAMA0\) for MMDVM GPIO hats\nenable_uart=1\n(?:dtoverlay=miniuart-bt\n)?",
+    r"\n?# DockStar: enable Raspberry Pi I2C \(/dev/i2c-1\) for OLED displays\ndtparam=i2c_arm=on\n?",
+]
+for pat in legacy_patterns:
+    text = re.sub(pat, "\n", text)
+
+text = text.rstrip() + "\n\n" + block + "\n"
+cfg_path.write_text(text, encoding="utf-8")
+PYEOF
+
+  after_hash="$(sha256sum "${cfg}" | awk '{print $1}')"
+  if [[ "${before_hash}" != "${after_hash}" ]]; then
     NEEDS_REBOOT=1
   fi
+
   install -d -m 0755 /etc/modules-load.d
   printf 'i2c-dev\n' > /etc/modules-load.d/dockstar-i2c.conf
   modprobe i2c-dev 2>/dev/null || true
